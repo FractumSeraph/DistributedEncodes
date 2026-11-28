@@ -17,6 +17,7 @@ on:
     branches: [main]
     paths:
       - "android/**"
+      - "!android/**/*.md"      # documentation alone is not a new app version
       - "worker_template.py"
       - ".github/workflows/android.yml"
   workflow_dispatch:
