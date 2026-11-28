@@ -30,7 +30,7 @@ except ImportError:
     exit(1)
 
 # Flask & Extensions
-from flask import Flask, request, jsonify, render_template, send_from_directory, send_file, Response, abort, after_this_request
+from flask import Flask, request, jsonify, render_template, send_from_directory, send_file, Response, abort, after_this_request, redirect
 from werkzeug.exceptions import HTTPException
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -89,13 +89,18 @@ try:
     except ImportError:
         CHUNK_DURATION_SEC = 300
 
-    # The Android app's APK, offered on the dashboard and at /dl/android when
-    # the file exists (build it with android/ffmpeg/build.sh + gradlew, see
-    # android/README.md, and copy it here).
+    # The Android app, offered on the dashboard at /dl/android: served from
+    # ANDROID_APK_FILE when that file exists here, otherwise a redirect to
+    # ANDROID_APK_URL (the latest GitHub release, which the app's own updater
+    # also uses).
     try:
         from config import ANDROID_APK_FILE
     except ImportError:
         ANDROID_APK_FILE = "FractumWorker.apk"
+    try:
+        from config import ANDROID_APK_URL
+    except ImportError:
+        ANDROID_APK_URL = "https://github.com/FractumSeraph/DistributedEncodes/releases/latest/download/FractumWorker.apk"
 
     # [SECURITY] When True, worker endpoints require a valid X-Worker-Token
     # (or ?token=). Requests with NO token are rejected, not waved through.
@@ -3369,9 +3374,12 @@ def download_worker_signature():
 
 @app.route('/dl/android', methods=['GET', 'HEAD'])
 def download_android_app():
-    """The Android worker app (a sideloaded APK), when the server has one."""
+    """The Android worker app: a local copy when there is one, else the latest
+    release on GitHub."""
     path = os.path.abspath(ANDROID_APK_FILE)
     if not os.path.isfile(path):
+        if ANDROID_APK_URL:
+            return redirect(ANDROID_APK_URL, code=302)
         return abort(404)
     return send_file(path, mimetype='application/vnd.android.package-archive',
                      as_attachment=True, download_name='FractumWorker.apk')

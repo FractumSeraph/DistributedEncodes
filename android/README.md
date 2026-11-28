@@ -48,7 +48,7 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties
 # -> app/build/outputs/apk/release/app-release.apk
 ```
 
-Copy the APK next to `manager.py` as `FractumWorker.apk` (or set `ANDROID_APK_FILE` in `config.py`). The dashboard then offers it, and `/dl/android` serves it.
+The dashboard offers the app at `/dl/android`, which redirects to the latest GitHub release. To serve your own build instead, copy it next to `manager.py` as `FractumWorker.apk` (or set `ANDROID_APK_FILE` in `config.py`).
 
 **Automatic builds.** `.github/workflows/android.yml` builds the app on every push to `main` that touches `android/`, `worker_template.py` or the workflow, or when started by hand (Actions -> Android app -> Run workflow). It caches the FFmpeg build, which is rebuilt only when `ffmpeg/build.sh` changes. Each run gets versionCode 100 + the run number and versionName `1.2.<versionCode>`. With the signing secrets set, it publishes a release `android-v1.2.<n>` containing `FractumWorker.apk` and `update.json`, marked latest. The app's updater reads `releases/latest/download/update.json`. Without the secrets, the APK is kept only as a workflow artifact.
 
