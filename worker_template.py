@@ -138,7 +138,7 @@ except ImportError as _e:
 DEFAULT_MANAGER_URL = "https://encode.fractumseraph.net/"
 DEFAULT_USERNAME = "Anonymous"
 DEFAULT_WORKERNAME = f"Node-{int(time.time())}"
-WORKER_VERSION = "3.18.1"
+WORKER_VERSION = "3.18.2"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
@@ -1032,6 +1032,29 @@ def toggle_processes(suspend=True):
                     sig = signal.SIGSTOP if suspend else signal.SIGCONT  # type: ignore[attr-defined]
                     os.kill(proc.pid, sig)
                 except: pass
+
+def _finish_proc(proc, timeout=15):
+    """Stop (if still running), reap and close an ffmpeg started with a stdout
+    pipe. Left open, the pipe was closed only when Python got round to it,
+    which it reports as "ResourceWarning: unclosed file" (shown by the Android
+    app), and an unreaped process lingers as a zombie."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=timeout)
+    except Exception:
+        pass
+    for stream in (proc.stdout, proc.stderr, proc.stdin):
+        try:
+            if stream is not None:
+                stream.close()
+        except Exception:
+            pass
 
 def kill_processes():
     ABORT_EVENT.set()
@@ -3512,9 +3535,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                 watch.stop()
                 with PROC_LOCK:
                     if worker_id in ACTIVE_PROCS: del ACTIVE_PROCS[worker_id]
-                if proc.poll() is None:
-                    try: proc.kill()
-                    except Exception: pass
+                _finish_proc(proc)
             if SHUTDOWN_EVENT.is_set(): break
             if watch.stall_killed:
                 log_buffer.append("Stream ends prematurely (no progress; ffmpeg stopped by the stall watchdog)\n")
@@ -3931,6 +3952,9 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                             except: pass
                     with PROC_LOCK:
                         if worker_id in ACTIVE_PROCS: del ACTIVE_PROCS[worker_id]
+                    with PROC_LOCK:
+                        if ACTIVE_PROCS.get(worker_id) is _r_rem: del ACTIVE_PROCS[worker_id]
+                    _finish_proc(_r_rem)
                     if SHUTDOWN_EVENT.is_set():
                         break  # keep partial + checkpoint for the next run
                     if _r_stalled:
@@ -4542,9 +4566,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                         _hb_stop.set()
                         with PROC_LOCK:
                             if worker_id in ACTIVE_PROCS: del ACTIVE_PROCS[worker_id]
-                        if proc.poll() is None:
-                            try: proc.kill()
-                            except Exception: pass
+                        _finish_proc(proc)
 
                     enc_time = time.time() - start_enc
                     if SHUTDOWN_EVENT.is_set(): break
