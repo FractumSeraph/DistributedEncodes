@@ -257,9 +257,8 @@
             flex-shrink: 0;
         }
         .announce button[hidden] { display: none; }
-        /* Links in the announcement keep the site's link colours. */
-        .announce a { color: var(--neon-green); }
-        .announce a:hover { color: var(--neon-pink); }
+        /* Links in the announcement use the announcement's own colour (underlined). */
+        .announce a { color: inherit; }
 
     </style>
 </head>
