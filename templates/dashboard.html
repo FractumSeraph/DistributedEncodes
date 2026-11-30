@@ -153,17 +153,21 @@
         
         .job-item { margin-bottom: 15px; border: 1px solid rgba(204,0,255,0.3); padding: 10px; background: rgba(0,0,0,0.4); }
         .job-header { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
-        .job-user { color: var(--neon-pink); font-size: 0.9em; font-weight: bold; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        /* Names wrap rather than being cut off: worker names can be long, and they are what people look for. */
+        .job-user { color: var(--neon-pink); font-size: 0.9em; font-weight: bold; min-width: 0; overflow-wrap: anywhere; }
         .job-percent { color: var(--neon-purple); font-size: 0.9em; font-weight: bold; white-space: nowrap; flex-shrink: 0; }
         .job-chunk { color: var(--neon-purple); }
 
-        /* Leaderboard: the name column takes what is left and truncates;
-           it used to run underneath the hours on long names. */
-        .lb-name { font-weight: bold; color: var(--text-light); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        /* Leaderboard: the name column takes what is left and wraps if it must
+           (it used to be cut off with "..."). */
+        .lb-name { font-weight: bold; color: var(--text-light); overflow-wrap: anywhere; }
         .lb-time { width: 82px; text-align: right; color: var(--neon-purple); white-space: nowrap; }
         .lb-files { width: 84px; text-align: right; color: var(--text-dim); font-size: 0.85em; white-space: nowrap; }
+        .lb-files-sub { display: none; }
         @media (max-width: 480px) {
-            .lb-files { width: 62px; font-size: 0.75em; }
+            /* Phones: the file count goes under the hours, so the name gets that column's width. */
+            .lb-files { display: none; }
+            .lb-files-sub { display: block; color: var(--text-dim); font-size: 0.75em; }
             .lb-time { width: 70px; }
         }
         .job-file { color: var(--text-dim); font-size: 0.85em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 5px; }
@@ -306,19 +310,6 @@
             <div class="card">
                 <div class="card-header"><h3>>> ACTIVE_WORKERS</h3></div>
                 <div id="active-list"><div style="color:#888; padding:10px;">Scanning...</div></div>
-            </div>
-
-            <div class="card">
-                <div class="card-header"><h3>>> UP_NEXT</h3></div>
-                <div id="queue-list" style="max-height: 300px; overflow-y: auto;">
-                    <div style="color:#888; padding:10px;">Loading...</div>
-                </div>
-                <div id="queue-stalled" style="display:none; border-top:1px solid rgba(255,176,0,0.25);
-                     margin-top:8px; padding-top:8px;">
-                    <div style="color:#ffb000; font-size:0.78em; letter-spacing:0.06em; padding:2px 10px 6px;"
-                         id="queue-stalled-head"></div>
-                    <div id="queue-stalled-list" style="max-height:160px; overflow-y:auto;"></div>
-                </div>
             </div>
         </div>
     </div>
@@ -489,7 +480,6 @@
                         file: j.filename,
                         progress: j.progress
                     })),
-                    queue_items: rawData.queue_items || []
                 };
                 
                 document.getElementById('total').innerText = data.queue.total;
@@ -528,7 +518,7 @@
                     `<tr>
                         <td style="width: 40px; color:var(--text-dim)">#${i+1}</td>
                         <td class="lb-name" title="${escapeHTML(u.name)}">${escapeHTML(u.name)}</td>
-                        <td class="lb-time">${fmtTime(u.time)}</td>
+                        <td class="lb-time">${fmtTime(u.time)}<span class="lb-files-sub">${u.count} file${u.count !== 1 ? 's' : ''}</span></td>
                         <td class="lb-files">${u.count} file${u.count !== 1 ? 's' : ''}</td>
                     </tr>`
                 ).join('') : '<tr><td colspan="4" style="text-align:center; color:var(--text-dim); padding:20px;">// NO DATA //</td></tr>';
@@ -560,47 +550,6 @@
                     </div>`;
                 }).join('') : '<div style="color:var(--text-dim); padding:10px;">// SYSTEM IDLE</div>';
 
-                const qList = document.getElementById('queue-list');
-                if (qList) {
-                    qList.innerHTML = data.queue_items.length ? data.queue_items.map(j => {
-                        const cleanName = j.filename.split('/').pop();
-                        const sizeMB = j.file_size > 0 ? (j.file_size / 1024 / 1024).toFixed(0) + ' MB' : '';
-                        return `
-                        <div class="job-item" style="border-color: rgba(204,0,255,0.1); padding: 8px;">
-                            <div style="display:flex; justify-content:space-between; align-items:center;">
-                                <div class="job-file" style="color:var(--text-dim); margin:0; flex:1;" title="${escapeHTML(cleanName)}">${escapeHTML(cleanName)}</div>
-                                ${sizeMB ? `<div style="color:#555; font-size:0.78em; flex-shrink:0; padding-left:8px;">${sizeMB}</div>` : ''}
-                            </div>
-                        </div>`;
-                    }).join('') : '<div style="color:var(--text-dim); padding:10px;">// QUEUE EMPTY</div>';
-                }
-
-                // Queued, but no chunk worker will ever take them: they were
-                // marked whole-file-only or burned through their retries, and
-                // every worker keeps taking chunks while any chunkable job is
-                // left. Without this they were simply missing from the panel
-                // while still inflating the queue-depth count.
-                const stalled = rawData.queue_stalled || 0;
-                const sBox = document.getElementById('queue-stalled');
-                if (sBox) {
-                    if (stalled > 0) {
-                        sBox.style.display = 'block';
-                        document.getElementById('queue-stalled-head').innerText =
-                            `// ${stalled} WHOLE-FILE ONLY \u2014 NORMAL WORKERS TAKE THESE A FEW AT A TIME`;
-                        document.getElementById('queue-stalled-list').innerHTML =
-                            (rawData.queue_stalled_items || []).map(j => {
-                                const nm = j.id.split('/').pop();
-                                return `<div class="job-item" style="border-color:rgba(255,176,0,0.15); padding:6px 8px;">
-                                    <div style="display:flex; justify-content:space-between; align-items:center;">
-                                      <div class="job-file" style="color:#8a7a4a; margin:0; flex:1;"
-                                           title="${escapeHTML(nm)}">${escapeHTML(nm)}</div>
-                                      <div style="color:#6b5c34; font-size:0.72em; flex-shrink:0; padding-left:8px;">${escapeHTML(j.why || '')}</div>
-                                    </div></div>`;
-                            }).join('');
-                    } else {
-                        sBox.style.display = 'none';
-                    }
-                }
 
                 // Which code the manager PROCESS is running. A manual
                 // `git pull` used to leave new files on disk and the old code
