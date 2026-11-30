@@ -138,7 +138,7 @@ except ImportError as _e:
 DEFAULT_MANAGER_URL = "https://encode.fractumseraph.net/"
 DEFAULT_USERNAME = "Anonymous"
 DEFAULT_WORKERNAME = f"Node-{int(time.time())}"
-WORKER_VERSION = "3.18.2"
+WORKER_VERSION = "3.18.3"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
@@ -512,6 +512,16 @@ if HAS_TEXTUAL:
             # from the race-condition echo of the *same* keypress handled by both
             # Textual's binding and the _tty_key_reader fallback simultaneously.
             self._pause_requested_at = 0.0
+            # The main screen's widgets, looked up once in on_mount. Looking
+            # them up again on every tick searched whichever screen was on
+            # top: with the pause dialog open, Textual 2.x raised NoMatches
+            # for '#workers-table' and the whole TUI crashed (pause -> finish
+            # on Debian 13's python3-textual), and log lines written while
+            # the dialog was open were dropped.
+            self._table = None
+            self._log_panel = None
+            self._stats_bar = None
+            self._pending_log = []
 
         def compose(self) -> ComposeResult:
             yield Header()
@@ -530,6 +540,12 @@ if HAS_TEXTUAL:
 
         def on_mount(self) -> None:
             table = self.query_one("#workers-table", DataTable)
+            self._table = table
+            self._log_panel = self.query_one("#log-panel", RichLog)
+            self._stats_bar = self.query_one("#stats-bar", Label)
+            for _m in self._pending_log:
+                self._log_panel.write(_m)
+            self._pending_log = []
             # Explicit column widths. Without them, DataTable sizes each column
             # to its header + the initial '-' placeholder and update_width=False
             # freezes that forever — "Current File" was stuck at 12 cells and
@@ -646,7 +662,9 @@ if HAS_TEXTUAL:
 
         def _tick(self) -> None:
             """Refresh the workers table and stats bar from shared state."""
-            table = self.query_one("#workers-table", DataTable)
+            table = self._table
+            if table is None:
+                return
             now = time.time()
 
             for wid in self._worker_ids:
@@ -723,7 +741,8 @@ if HAS_TEXTUAL:
                 f"{quota_str}"
             )
             try:
-                self.query_one("#stats-bar", Label).update(stats)
+                if self._stats_bar is not None:
+                    self._stats_bar.update(stats)
             except Exception:
                 pass
 
@@ -771,7 +790,10 @@ if HAS_TEXTUAL:
 
         def write_log(self, message: str) -> None:
             try:
-                self.query_one("#log-panel", RichLog).write(message)
+                if self._log_panel is None:
+                    self._pending_log.append(message)   # before on_mount
+                else:
+                    self._log_panel.write(message)
             except Exception:
                 pass
 
