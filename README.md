@@ -140,6 +140,7 @@ irm https://encode.fractumseraph.net/install/windows | iex
 The script asks for a username and a worker name (press Enter to use the computer's name), installs Python 3.11 per-user if it is missing, downloads the worker into `%USERPROFILE%\FractumWorker`, and starts it. The worker's own FFmpeg build (~130 MB) and the TUI library are fetched automatically on first run.
 
 - Re-run the same line any time to update and restart the worker — the identity saved in `worker_config.json` is reused, so it only asks once.
+- The worker updates itself and restarts in the same window (worker 3.20.1+). Before that, the restart on Windows could close the window (Windows Terminal) and leave the worker stopped.
 - The worker picks its number of job slots itself (*Auto jobs*). Append `?jobs=2` for a fixed number, or `?series_id=X` to focus on one series (combine with `&`).
 
 <details>

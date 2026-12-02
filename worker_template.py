@@ -24,6 +24,81 @@ _TEXTUAL_MIN_VERSION = (0, 47)   # Select (the timer dropdowns)
 
 _VENV_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.worker_venv')
 
+# ---------------------------------------------------------------------------
+# Restarting the worker (after an update, or once the TUI library is in place)
+# ---------------------------------------------------------------------------
+# On Linux and macOS os.execv replaces the running program in place. Windows
+# has no such call: Python's os.execv starts a new process and ends the old
+# one at once. Whatever started the worker sees it end: Windows Terminal then
+# closes its tab (killing the new copy with it), a .bat file or a PowerShell
+# prompt carries on while the new copy fights it for the keyboard, and a
+# scheduled task counts the worker as finished. So on Windows the first
+# process stays: it runs the worker as a child and waits, and a child that
+# needs a restart exits with _RESTART_EXIT so the first process starts it again.
+_RESTART_EXIT = 75
+_SUPERVISED_ENV = "FRACTUM_SUPERVISED"
+_RESTART_FILE_ENV = "FRACTUM_RESTART_FILE"
+# Settings a restart carries over (set in os.environ by the running worker).
+_CARRY_ENV = ("FRACTUM_SCHEDULE", "FRACTUM_UPDATE_FAILED")
+
+def _restart(executable, argv):
+    """Run argv (argv[0] is the program) in place of this worker."""
+    try:
+        sys.stdout.flush(); sys.stderr.flush()
+    except Exception:
+        pass
+    if os.name != 'nt':
+        os.execv(executable, argv)
+        return
+    if os.environ.get(_SUPERVISED_ENV) == "1" and os.environ.get(_RESTART_FILE_ENV):
+        # The first process starts us again; hand it the settings to keep.
+        try:
+            with open(os.environ[_RESTART_FILE_ENV], 'w') as f:
+                json.dump({"argv": argv, "env": {k: os.environ.get(k) for k in _CARRY_ENV}}, f)
+        except Exception:
+            pass
+        os._exit(_RESTART_EXIT)
+    _supervise(argv)
+
+def _supervise(argv):
+    """Windows: run the worker as a child, again each time it asks for a
+    restart, and exit with its exit code when it stops for good."""
+    import tempfile
+    restart_file = os.path.join(tempfile.gettempdir(), f"fractum_restart_{os.getpid()}.json")
+    # Ctrl+C reaches every program in the console window: the child handles
+    # it (its pause menu); here it must do nothing.
+    for _sig in ('SIGINT', 'SIGBREAK'):
+        try:
+            signal.signal(getattr(signal, _sig), lambda *_a: None)
+        except Exception:
+            pass
+    env = dict(os.environ)
+    env[_SUPERVISED_ENV] = "1"
+    env[_RESTART_FILE_ENV] = restart_file
+    while True:
+        try:
+            if os.path.exists(restart_file):
+                os.remove(restart_file)
+        except Exception:
+            pass
+        try:
+            rc = subprocess.call(argv, env=env)
+        except Exception as e:
+            print(f"[!] Could not restart the worker: {e}")
+            os._exit(1)
+        if rc != _RESTART_EXIT:
+            os._exit(rc)
+        try:
+            with open(restart_file) as f:
+                info = json.load(f)
+            argv = info.get("argv") or argv
+            for k, v in (info.get("env") or {}).items():
+                if k in _CARRY_ENV:
+                    if v is None: env.pop(k, None)
+                    else: env[k] = v
+        except Exception:
+            pass
+
 def _bootstrap_textual():
     """Auto-install/upgrade textual if missing or too old, then re-exec.
 
@@ -53,7 +128,7 @@ def _bootstrap_textual():
     )
     if result.returncode == 0:
         print("[*] textual installed — restarting...")
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+        _restart(sys.executable, [sys.executable] + sys.argv)
 
     # Attempt 2: create/reuse a local venv and install there
     print("[*] pip install failed (system-managed env?) — trying local venv...")
@@ -84,7 +159,7 @@ def _bootstrap_textual():
         )
         if result2.returncode == 0:
             print(f"[*] textual installed in venv — restarting under {venv_python} ...")
-            os.execv(venv_python, [venv_python] + sys.argv)
+            _restart(venv_python, [venv_python] + sys.argv)
         else:
             print(f"[!] venv pip install failed:\n{result2.stderr.strip()}")
     except Exception as _ve:
@@ -138,7 +213,7 @@ except ImportError as _e:
 DEFAULT_MANAGER_URL = "https://encode.fractumseraph.net/"
 DEFAULT_USERNAME = "Anonymous"
 DEFAULT_WORKERNAME = f"Node-{int(time.time())}"
-WORKER_VERSION = "3.20.0"
+WORKER_VERSION = "3.20.1"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
@@ -2051,7 +2126,7 @@ def apply_update(manager_url):
     if EMBEDDED:
         raise RestartForUpdate(version)
     try:
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+        _restart(sys.executable, [sys.executable] + sys.argv)
     except Exception as e:
         safe_print(f"[!] Could not restart the worker: {e}")
 
