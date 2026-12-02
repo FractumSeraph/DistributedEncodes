@@ -43,6 +43,8 @@ Encoded output is intended for [https://vsv.fractumseraph.net/](https://vsv.frac
 | `--no-auto-update` | off | Never replace the worker script with a newer version from the manager; the worker only says when one is available (download `<manager>/dl/worker` over the script yourself). The manager still turns away workers older than its `MIN_CLIENT_VERSION`. Updates that are installed are always checked against the project's signing key (see Security Notes) |
 | `--ffmpeg PATH` | *(worker's own build)* | Use this FFmpeg instead of the worker's own build (see below); `ffprobe` is taken from the same folder |
 | `--wallet ADDR` | *(none)* | FractumCoin wallet address — verified uploads are credited to it for later payout (saved to `worker_config.json`) |
+| `--stop-at HH:MM` | *(none)* | At this local time, finish the work in hand and exit (like **F** in the pause menu). With `--start-at`: the end of a daily window (see *Timer* below) |
+| `--start-at HH:MM` | *(none)* | Take work only from this local time on. With `--stop-at`: a daily window; without it: idle until then, then work normally |
 
 The `WORKER_SECRET` environment variable is the preferred way to pass the auth token.
 
@@ -198,14 +200,25 @@ When running with the Textual TUI (default — installed automatically on first 
 | `C` | Resume encoding from where it was paused |
 | `F` | Finish the current job, then stop |
 | `S` | Kill all encodes and exit immediately |
+| `T` | **Timer**: set a daily start and/or stop time (dropdowns for hour and minute) |
 
 Pressing `P` or `Ctrl+C` a second time while already paused acts as an immediate force-stop.
+
+**Timer** (worker 3.19.0+; also `--start-at` / `--stop-at`, and `T` in the plain-text pause menu). Times are the computer's local time; a time that has already passed today means tomorrow.
+
+| Set | What happens |
+|---|---|
+| Stop only | At that time the worker finishes the work in hand (it may run past the time), then exits. |
+| Start and stop | A daily window, which may cross midnight (e.g. 22:00–07:00). Inside it the worker works; at the stop time it finishes the work in hand and stays running but idle, taking work again at the start time, every day. |
+| Start only | The worker stays idle until that time, then works normally. |
+
+Work in progress is never frozen or thrown away by the timer. The schedule shows in the stats bar and in the pause menu. It is not saved between runs (a self-update restart keeps it); use the flags to set it every time, for example in a service.
 
 FFmpeg is frozen at the OS level during a pause (`NtSuspendProcess` on Windows, `SIGSTOP` on Linux), so CPU usage drops to zero.
 
 **Table columns:** Worker · Current File · Phase · Progress · Elapsed · Done · ETA
 
-**Stats bar** (below the table): shows session totals — jobs completed, gigabytes uploaded, uptime, and quota remaining (if `--daily-quota` is set).
+**Stats bar** (below the table): shows session totals — jobs completed, gigabytes uploaded, uptime, quota remaining (if `--daily-quota` is set) and the timer, if one is set.
 
 ---
 
