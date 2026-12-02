@@ -19,8 +19,8 @@ import hashlib
 from datetime import datetime, timedelta
 
 # Textual TUI (optional — install with: pip install textual)
-# Minimum required version: 0.20 (RichLog, ModalScreen, Binding, DataTable etc.)
-_TEXTUAL_MIN_VERSION = (0, 20)
+# Minimum required version: 0.47 (RichLog, ModalScreen, Binding, DataTable, Select)
+_TEXTUAL_MIN_VERSION = (0, 47)   # Select (the timer dropdowns)
 
 _VENV_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.worker_venv')
 
@@ -122,7 +122,7 @@ try:
             f">= {'.'.join(str(x) for x in _TEXTUAL_MIN_VERSION)} required"
         )
     from textual.app import App, ComposeResult
-    from textual.widgets import Header, Footer, RichLog, DataTable, Button, Label
+    from textual.widgets import Header, Footer, RichLog, DataTable, Button, Label, Select
     from textual.screen import ModalScreen
     from textual.containers import Horizontal, Vertical
     from textual.binding import Binding
@@ -138,7 +138,7 @@ except ImportError as _e:
 DEFAULT_MANAGER_URL = "https://encode.fractumseraph.net/"
 DEFAULT_USERNAME = "Anonymous"
 DEFAULT_WORKERNAME = f"Node-{int(time.time())}"
-WORKER_VERSION = "3.18.3"
+WORKER_VERSION = "3.19.0"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
@@ -384,6 +384,7 @@ if HAS_TEXTUAL:
             Binding("c", "choose_continue", show=False),
             Binding("f", "choose_finish", show=False),
             Binding("s", "choose_stop", show=False),
+            Binding("t", "choose_timer", show=False),
             Binding("escape", "choose_continue", show=False),
         ]
 
@@ -398,14 +399,20 @@ if HAS_TEXTUAL:
                 yield Label(Text("C  Continue   carry on encoding"), classes="pause-help")
                 yield Label(Text("F  Finish     complete the current work, then exit"), classes="pause-help")
                 yield Label(Text("S  Stop       stop now and hand the work back"), classes="pause-help")
+                yield Label(Text("T  Timer      set a daily start / stop time"), classes="pause-help")
+                _st = schedule_text()
+                if _st:
+                    yield Label(Text(f"   Now: {_st}"), classes="pause-help")
                 with Horizontal(id="pause-buttons"):
                     yield Button(Text("[C] Continue"), id="btn-continue", variant="success")
                     yield Button(Text("[F] Finish"), id="btn-finish", variant="warning")
                     yield Button(Text("[S] Stop"), id="btn-stop", variant="error")
+                    yield Button(Text("[T] Timer"), id="btn-timer", variant="primary")
 
         def action_choose_continue(self) -> None: self.dismiss("continue")
         def action_choose_finish(self) -> None: self.dismiss("finish")
         def action_choose_stop(self) -> None: self.dismiss("stop")
+        def action_choose_timer(self) -> None: self.dismiss("timer")
 
         def on_key(self, event) -> None:
             """Explicit key handler — belt-and-suspenders in case BINDINGS
@@ -414,11 +421,85 @@ if HAS_TEXTUAL:
             if key in ('c', 'escape'): self.dismiss("continue")
             elif key == 'f':           self.dismiss("finish")
             elif key == 's':           self.dismiss("stop")
+            elif key == 't':           self.dismiss("timer")
 
         def on_button_pressed(self, event: Button.Pressed) -> None:
-            choices = {"btn-continue": "continue", "btn-finish": "finish", "btn-stop": "stop"}
+            choices = {"btn-continue": "continue", "btn-finish": "finish", "btn-stop": "stop",
+                       "btn-timer": "timer"}
             if event.button.id in choices:
                 self.dismiss(choices[event.button.id])
+
+
+    # Select's "nothing chosen" value is Select.NULL in newer Textual,
+    # Select.BLANK in older releases.
+    _SELECT_NONE = getattr(Select, "NULL", getattr(Select, "BLANK", None))
+
+    class ScheduleModal(ModalScreen):
+        """Pick a daily start and/or stop time (local time) with dropdowns."""
+
+        BINDINGS = [  # type: ignore[assignment]
+            Binding("escape", "cancel", show=False),
+        ]
+
+        def compose(self) -> ComposeResult:
+            hours = [(f"{h:02d}", h) for h in range(24)]
+            with Vertical(id="sched-dialog"):
+                yield Label("⏰  TIMER: DAILY START / STOP", id="sched-title")
+                for _line in ("Local time. Leave a row on -- to not use it.",
+                              "",
+                              "Stop only:  at that time finish the work in hand, then exit.",
+                              "Both:       work inside the window every day; outside it,",
+                              "            finish the work in hand and stay idle.",
+                              "Start only: stay idle until then, then work."):
+                    yield Label(Text(_line), classes="pause-help")
+                for row in ("stop", "start"):
+                    cur = SCHEDULE[row]
+                    mins = sorted(set(range(0, 60, 5)) | ({cur[1]} if cur else set()))
+                    with Horizontal(classes="sched-row"):
+                        yield Label(f"{row.title()} at", classes="sched-label")
+                        kw_h = {"value": cur[0]} if cur else {}
+                        kw_m = {"value": cur[1]} if cur else {}
+                        yield Select(hours, prompt="--", allow_blank=True, id=f"sched-{row}-h",
+                                     classes="sched-select", **kw_h)
+                        yield Label(":", classes="sched-colon")
+                        yield Select([(f"{m:02d}", m) for m in mins], prompt="--", allow_blank=True,
+                                     id=f"sched-{row}-m", classes="sched-select", **kw_m)
+                yield Label("", id="sched-error")
+                with Horizontal(id="sched-buttons"):
+                    yield Button("Save", id="sched-save", variant="success")
+                    yield Button("Clear", id="sched-clear", variant="warning")
+                    yield Button("Cancel", id="sched-cancel")
+
+        def on_mount(self) -> None:
+            try:
+                self.query_one("#sched-stop-h", Select).focus()
+            except Exception:
+                pass
+
+        def _row(self, row):
+            h = self.query_one(f"#sched-{row}-h", Select).value
+            m = self.query_one(f"#sched-{row}-m", Select).value
+            blank = lambda v: v is None or v is _SELECT_NONE or not isinstance(v, int)
+            if blank(h) and blank(m):
+                return None
+            if blank(h) or blank(m):
+                raise ValueError(f"Choose both hour and minute for {row}, or neither.")
+            return (int(h), int(m))
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
+
+        def on_button_pressed(self, event: Button.Pressed) -> None:
+            bid = event.button.id
+            if bid == "sched-cancel":
+                self.dismiss(None)
+            elif bid == "sched-clear":
+                self.dismiss((None, None))
+            elif bid == "sched-save":
+                try:
+                    self.dismiss((self._row("start"), self._row("stop")))
+                except ValueError as e:
+                    self.query_one("#sched-error", Label).update(Text(str(e)))
 
     # ---------------------------------------------------------------------------
     # Main application
@@ -449,7 +530,7 @@ if HAS_TEXTUAL:
             margin: 0 1 1 1;
             border: solid $primary-darken-2;
         }
-        PauseModal {
+        PauseModal, ScheduleModal {
             align: center middle;
             background: $background 75%;
         }
@@ -457,7 +538,7 @@ if HAS_TEXTUAL:
             background: $surface;
             border: thick $warning;
             padding: 1 3;
-            width: 66;
+            width: 72;
             max-width: 100%;
             height: auto;
         }
@@ -486,6 +567,22 @@ if HAS_TEXTUAL:
         /* Equal shares of the row: with fixed-width buttons the third one
            was pushed past the edge of the dialog and cut off. */
         #pause-buttons Button { width: 1fr; min-width: 10; margin: 0 1; }
+        #sched-dialog {
+            background: $surface;
+            border: thick $primary;
+            padding: 1 3;
+            width: 74;
+            max-width: 100%;
+            height: auto;
+        }
+        #sched-title { width: 100%; text-align: center; color: $primary; text-style: bold; padding-bottom: 1; }
+        .sched-row { height: auto; width: 100%; padding-top: 1; }
+        .sched-label { width: 10; padding-top: 1; }
+        .sched-colon { width: 1; padding-top: 1; }
+        .sched-select { width: 14; }
+        #sched-error { color: $error; width: 100%; padding-top: 1; }
+        #sched-buttons { height: auto; width: 100%; padding-top: 1; }
+        #sched-buttons Button { width: 1fr; min-width: 8; margin: 0 1; }
         """
 
         BINDINGS = [  # type: ignore[assignment]
@@ -643,6 +740,10 @@ if HAS_TEXTUAL:
                                 _TUI_SIGNAL = 'choice:finish'
                             elif c == 's':
                                 _TUI_SIGNAL = 'choice:stop'
+                            elif c == 't':
+                                _TUI_SIGNAL = 'choice:timer'
+                            elif c == '\x1b':
+                                _TUI_SIGNAL = 'choice:continue'
                         else:
                             if c == 'p' and _TUI_SIGNAL is None:
                                 _TUI_SIGNAL = 'pause'
@@ -665,6 +766,12 @@ if HAS_TEXTUAL:
             table = self._table
             if table is None:
                 return
+            # A timed finish while a dialog is open: it no longer applies.
+            if SHUTDOWN_EVENT.is_set() and isinstance(self.screen, (PauseModal, ScheduleModal)):
+                try:
+                    self.pop_screen()
+                except Exception:
+                    pass
             now = time.time()
 
             for wid in self._worker_ids:
@@ -740,6 +847,9 @@ if HAS_TEXTUAL:
                 f"  \u2502  Uptime: {uptime_str}"
                 f"{quota_str}"
             )
+            _st = schedule_text()
+            if _st:
+                stats += f"  \u2502  {_st}"
             try:
                 if self._stats_bar is not None:
                     self._stats_bar.update(stats)
@@ -764,6 +874,8 @@ if HAS_TEXTUAL:
                     # same time (race condition).  Ignore it; the modal stays open.
                     if time.monotonic() - self._pause_requested_at < 0.5:
                         return
+                    if isinstance(self.screen, ScheduleModal):
+                        return              # setting the timer: not a force-stop
                     if isinstance(self.screen, PauseModal):
                         self.screen.dismiss("stop")
                     else:
@@ -772,6 +884,12 @@ if HAS_TEXTUAL:
                 self.action_request_quit()
             elif sig.startswith('choice:'):
                 choice = sig[len('choice:'):]
+                if isinstance(self.screen, ScheduleModal):
+                    # The fallback key reader cannot drive the dropdowns; let
+                    # c / Esc leave the timer window, and ignore the rest.
+                    if choice == 'continue':
+                        self.screen.dismiss(None)
+                    return
                 # SSH/tmux keyboard fallback: dismiss the modal so the callback
                 # fires automatically, rather than calling _handle_pause_result
                 # directly (which would leave the modal open on screen).
@@ -820,6 +938,10 @@ if HAS_TEXTUAL:
 
         def _handle_pause_result(self, choice) -> None:
             global PAUSE_REQUESTED
+            if choice == "timer":
+                # Still paused: set the timer, then back to the pause menu.
+                self.push_screen(ScheduleModal(), callback=self._handle_schedule_result)
+                return
             if choice == "continue":
                 PAUSE_REQUESTED = False
                 threading.Thread(target=lambda: toggle_processes(suspend=False),
@@ -839,6 +961,12 @@ if HAS_TEXTUAL:
                 PAUSE_REQUESTED = False
                 self.write_log("[*] Stopping immediately...")
                 self.set_timer(1.5, self.exit)
+
+        def _handle_schedule_result(self, result) -> None:
+            if result is not None:
+                set_schedule(result[0], result[1])
+            if PAUSE_REQUESTED and not SHUTDOWN_EVENT.is_set():
+                self.push_screen(PauseModal(), callback=self._handle_pause_result)
 
         def action_request_quit(self) -> None:
             SHUTDOWN_EVENT.set()
@@ -1054,6 +1182,144 @@ def toggle_processes(suspend=True):
                     sig = signal.SIGSTOP if suspend else signal.SIGCONT  # type: ignore[attr-defined]
                     os.kill(proc.pid, sig)
                 except: pass
+
+
+# ---------------------------------------------------------------------------
+# Timed start / stop (worker 3.19.0)
+#
+# Times of day in the computer's local time zone, (hour, minute) or None.
+#   stop only       at that time: finish the work in hand, then exit (as Finish)
+#   start and stop  a daily window: work inside it; at the stop time finish the
+#                   work in hand and stay running but idle until the start time
+#   start only      idle until that time, then work normally
+# Set with --start-at/--stop-at or in the TUI (pause menu, T). Not saved
+# between runs; carried across a self-update restart in FRACTUM_SCHEDULE.
+# ---------------------------------------------------------------------------
+SCHEDULE = {"start": None, "stop": None}
+_SCHEDULE_ENV = "FRACTUM_SCHEDULE"
+_sched_clock = datetime.now               # replaceable in tests
+_sched_state = {"stop_at": None, "start_after": None, "open": None}
+_SCHED_LOCK = threading.Lock()
+
+def parse_hhmm(text):
+    """'7:05' / '07:05' -> (7, 5). Raises ValueError otherwise."""
+    m = re.fullmatch(r'\s*(\d{1,2}):(\d{2})\s*', str(text or ''))
+    if not m:
+        raise ValueError(f"'{text}' is not a time like 07:30")
+    h, mi = int(m.group(1)), int(m.group(2))
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        raise ValueError(f"'{text}' is not a time between 00:00 and 23:59")
+    return (h, mi)
+
+def fmt_hhmm(hm):
+    return f"{hm[0]:02d}:{hm[1]:02d}"
+
+def _next_at(hm, now):
+    t = now.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+    return t if t > now else t + timedelta(days=1)
+
+def set_schedule(start, stop, announce=True):
+    """Replace the schedule (either may be None)."""
+    with _SCHED_LOCK:
+        now = _sched_clock()
+        SCHEDULE["start"], SCHEDULE["stop"] = start, stop
+        _sched_state["stop_at"] = _next_at(stop, now) if (stop and not start) else None
+        _sched_state["start_after"] = _next_at(start, now) if (start and not stop) else None
+        _sched_state["open"] = None
+        if start or stop:
+            os.environ[_SCHEDULE_ENV] = f"{fmt_hhmm(start) if start else ''}-{fmt_hhmm(stop) if stop else ''}"
+        else:
+            os.environ.pop(_SCHEDULE_ENV, None)
+    if announce:
+        safe_print(f"[*] {schedule_text() or 'Schedule cleared: working without a timer.'}")
+
+def schedule_from_env():
+    """The schedule a self-update restart carried over, or None."""
+    raw = os.environ.get(_SCHEDULE_ENV, '')
+    if '-' not in raw:
+        return None
+    a, b = raw.split('-', 1)
+    try:
+        return (parse_hhmm(a) if a else None, parse_hhmm(b) if b else None)
+    except ValueError:
+        return None
+
+def schedule_window_open(now=None):
+    """May the worker take new work now?"""
+    start, stop = SCHEDULE["start"], SCHEDULE["stop"]
+    if start is None:
+        return True                       # no start time: a stop is a one-off finish
+    now = now or _sched_clock()
+    if stop is None:
+        sa = _sched_state["start_after"]
+        return sa is None or now >= sa
+    m = now.hour * 60 + now.minute
+    a, b = start[0] * 60 + start[1], stop[0] * 60 + stop[1]
+    if a == b:
+        return True
+    return (a <= m < b) if a < b else (m >= a or m < b)
+
+def _when(dt, now):
+    """'07:00' today, '07:00 tomorrow' otherwise."""
+    return fmt_hhmm((dt.hour, dt.minute)) + ("" if dt.date() == now.date() else " tomorrow")
+
+def schedule_text(now=None):
+    """One line for the status bar / log, or '' without a schedule."""
+    start, stop = SCHEDULE["start"], SCHEDULE["stop"]
+    if not start and not stop:
+        return ""
+    now = now or _sched_clock()
+    if stop and not start:
+        sa = _sched_state["stop_at"]
+        return f"Finishing at {_when(sa, now)}" if sa else ""
+    if start and not stop:
+        sa = _sched_state["start_after"]
+        return f"Idle until {_when(sa, now)}" if (sa and now < sa) else ""
+    win = f"Schedule {fmt_hhmm(start)}-{fmt_hhmm(stop)}"
+    if schedule_window_open(now):
+        return f"{win}: working until {_when(_next_at(stop, now), now)}"
+    return f"{win}: idle until {_when(_next_at(start, now), now)}"
+
+def request_finish(reason=""):
+    """Take no new work, finish what is in hand, then exit (the F choice)."""
+    global PAUSE_REQUESTED
+    if reason:
+        safe_print(f"[*] {reason}")
+    if PAUSE_REQUESTED:
+        PAUSE_REQUESTED = False
+        MONITOR_PAUSED.clear()
+        threading.Thread(target=lambda: toggle_processes(suspend=False), daemon=True).start()
+    SHUTDOWN_EVENT.set()
+
+def schedule_tick():
+    """Act on the schedule (called every few seconds): fire a timed finish,
+    and log when the daily window opens or closes."""
+    with _SCHED_LOCK:
+        now = _sched_clock()
+        sa = _sched_state["stop_at"]
+        fire = bool(sa and now >= sa and not SHUTDOWN_EVENT.is_set())
+        if fire:
+            _sched_state["stop_at"] = None
+            SCHEDULE["stop"] = None
+            os.environ.pop(_SCHEDULE_ENV, None)
+        is_open = schedule_window_open(now) if SCHEDULE["start"] else None
+        was_open = _sched_state["open"]
+        _sched_state["open"] = is_open
+    if fire:
+        request_finish(f"Scheduled stop ({fmt_hhmm((sa.hour, sa.minute))}): finishing the work in hand, then exiting.")
+    if is_open is not None and was_open is not None and is_open != was_open:
+        if is_open:
+            safe_print(f"[*] Schedule: {fmt_hhmm(SCHEDULE['start'])}, taking work again.")
+        elif SCHEDULE["stop"]:
+            safe_print(f"[*] Schedule: {fmt_hhmm(SCHEDULE['stop'])}, finishing the work in hand, then idle "
+                       f"until {fmt_hhmm(SCHEDULE['start'])}.")
+
+def _schedule_loop():
+    while not SHUTDOWN_EVENT.wait(5):
+        try:
+            schedule_tick()
+        except Exception:
+            pass
 
 def _finish_proc(proc, timeout=15):
     """Stop (if still running), reap and close an ffmpeg started with a stdout
@@ -3178,6 +3444,8 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                 d["phase"] = "Probe"
             elif msg == "Quota Limit":
                 d.update({"phase": "Quota", "pct": 0, "file": "-", "job_start": 0.0})
+            elif msg == "Scheduled":
+                d.update({"phase": "Scheduled", "pct": 0, "file": "-", "job_start": 0.0})
             else:
                 d["phase"] = msg
         
@@ -3738,9 +4006,21 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
         upload_chunk_log()
         cleanup()
 
+    _sched_idle = False
     while not SHUTDOWN_EVENT.is_set():
         if PAUSE_REQUESTED:
              time.sleep(1); continue
+        if not schedule_window_open():
+            # Outside the daily window (or before a start time): the work in
+            # hand has finished; take nothing new until the window opens.
+            if not _sched_idle:
+                _sched_idle = True
+                update_status("Scheduled")
+            SHUTDOWN_EVENT.wait(5)
+            continue
+        if _sched_idle:
+            _sched_idle = False
+            update_status("Idle")
 
         # Reset per-iteration job id so the catch-all handler below can't
         # mis-report a failure against the PREVIOUS (already-completed) job
@@ -4927,6 +5207,15 @@ def run_worker(args):
         if quota_tracker.check_cap():
             print(f"[!] Quota already exceeded for today. Waiting until tomorrow.")
 
+    # Timed start / stop: one set in the TUI before a self-update restart
+    # wins over the command line, which only held the original flags.
+    _sched = schedule_from_env()
+    if _sched is None and (getattr(args, 'start_at', None) or getattr(args, 'stop_at', None)):
+        _sched = (args.start_at, args.stop_at)
+    if _sched and (_sched[0] or _sched[1]):
+        set_schedule(_sched[0], _sched[1])
+    threading.Thread(target=_schedule_loop, daemon=True, name="schedule").start()
+
     num_jobs = args.jobs if args.jobs > 0 else 1
     if num_jobs > 32: num_jobs = 32
     ENC_USAGE["slots"] = num_jobs
@@ -5097,6 +5386,7 @@ def run_worker(args):
             print(" [C]ontinue  - Resume encoding")
             print(" [F]inish    - Finish active, then stop")
             print(" [S]top      - Abort immediately")
+            print(" [T]imer     - Daily start / stop time" + (f"  (now: {schedule_text()})" if schedule_text() else ""))
             print(" Ctrl+C again - Force abort")
 
             # Open /dev/tty directly so input works even when stdin is a pipe
@@ -5110,12 +5400,30 @@ def run_worker(args):
 
             def _read_choice():
                 src = _input_src if _input_src else sys.stdin
-                sys.stdout.write("Select [c/f/s]: ")
+                sys.stdout.write("Select [c/f/s/t]: ")
                 sys.stdout.flush()
                 line = src.readline()
                 if not line:
                     raise EOFError
                 return line.strip().lower()
+
+            def _ask_time(what, cur):
+                src = _input_src if _input_src else sys.stdin
+                while True:
+                    sys.stdout.write(f"  {what} at HH:MM (Enter = {fmt_hhmm(cur) if cur else 'none'}, '-' = none): ")
+                    sys.stdout.flush()
+                    line = src.readline()
+                    if not line:
+                        raise EOFError
+                    v = line.strip()
+                    if v == '':
+                        return cur
+                    if v == '-':
+                        return None
+                    try:
+                        return parse_hhmm(v)
+                    except ValueError as e:
+                        print(f"  {e}")
 
             while PAUSE_REQUESTED:
                 try:
@@ -5131,6 +5439,13 @@ def run_worker(args):
                         MONITOR_PAUSED.clear()
                         toggle_processes(suspend=False)
                         SHUTDOWN_EVENT.set()
+                    elif choice == 't':
+                        print(" Local time. Stop only: finish the work in hand, then exit.")
+                        print(" Start and stop: work inside that window every day, idle outside it.")
+                        _stop = _ask_time("Stop", SCHEDULE["stop"])
+                        _start = _ask_time("Start", SCHEDULE["start"])
+                        set_schedule(_start, _stop)
+                        print(" Still paused. Select c to continue.")
                     elif choice == 's':
                         print("[*] Aborting...")
                         toggle_processes(suspend=False)
@@ -5237,6 +5552,17 @@ def build_arg_parser():
                         help="FractumCoin wallet address. Every verified upload is credited to "
                              "this address on the manager so encoding rewards can be paid out. "
                              "Saved to worker_config.json after first use.")
+    def _hhmm_arg(v):
+        try:
+            return parse_hhmm(v)
+        except ValueError as e:
+            raise argparse.ArgumentTypeError(str(e))
+    parser.add_argument("--start-at", type=_hhmm_arg, default=None, metavar="HH:MM",
+                        help="Start taking work at this local time each day (with --stop-at: a daily window; "
+                             "the worker stays running but idle outside it)")
+    parser.add_argument("--stop-at", type=_hhmm_arg, default=None, metavar="HH:MM",
+                        help="At this local time finish the work in hand; then exit, or with --start-at "
+                             "idle until the start time")
     parser.add_argument("--ffprobe", default=None, metavar="PATH",
                         help="With --ffmpeg: the ffprobe to use when it is not next to that ffmpeg "
                              "or not named ffprobe.")
