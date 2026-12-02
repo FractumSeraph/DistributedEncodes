@@ -5797,12 +5797,13 @@ def maintenance_loop():
 
                     # Prune the ever-growing system_logs table (nothing else does).
                     # Keep the most recent ~50k rows; the id index makes this cheap.
+                    # Done quietly: once the table is full this trims a few rows
+                    # every pass, and logging each trim filled the system log
+                    # with "Pruned N old system_logs row(s)" about once a minute.
                     cursor.execute("SELECT MAX(id) FROM system_logs")
                     _max_log_id = cursor.fetchone()[0]
                     if _max_log_id and _max_log_id > 50000:
                         cursor.execute("DELETE FROM system_logs WHERE id < ?", (_max_log_id - 50000,))
-                        if cursor.rowcount > 0:
-                            logs_to_write.append(("INFO", f"Pruned {cursor.rowcount} old system_logs row(s).", None))
 
                     # Prune error_reports the same way. Unlike system_logs and
                     # encode_logs this table had no pruning at all, so the admin
