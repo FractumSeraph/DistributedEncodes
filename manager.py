@@ -3397,14 +3397,21 @@ def api_series_list():
     series, stale = get_series_list()
     return jsonify({"series": series, "stale_series_keys": stale})
 
+def _jobs_arg(value):
+    """?jobs= for the install one-liners: a number of job slots, or 'auto'
+    (the default): the worker then adds and retires slots to suit the machine."""
+    v = (value or '').strip().lower()
+    if v.isdigit() and 1 <= int(v) <= 32:
+        return str(int(v))
+    return 'auto'
+
 @app.route('/install')
 def install_script():
     u = sanitize_input(request.args.get('username')) or 'Anonymous'
     w = sanitize_input(request.args.get('workername')) or 'LinuxNode'
     s_id = request.args.get('series_id', '')
     if s_id and not s_id.isdigit(): s_id = ''
-    j = request.args.get('jobs', '1')
-    if not j.isdigit(): j = '1'
+    j = _jobs_arg(request.args.get('jobs'))
     wallet = sanitize_wallet(request.args.get('wallet'))
     wallet_arg = f' --wallet "{wallet}"' if wallet else ''
     series_arg = f' --series-id "{s_id}"' if s_id else ''
@@ -3525,8 +3532,7 @@ def install_script_windows():
     to the machine's $env:COMPUTERNAME (saved to worker_config.json, so re-runs
     skip the prompts). jobs, series_id and wallet behave the same as on
     /install."""
-    j = request.args.get('jobs', '1')
-    if not j.isdigit(): j = '1'
+    j = _jobs_arg(request.args.get('jobs'))
     s_id = request.args.get('series_id', '')
     if s_id and not s_id.isdigit(): s_id = ''
     wallet = sanitize_wallet(request.args.get('wallet'))

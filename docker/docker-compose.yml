@@ -15,7 +15,7 @@ services:
       --manager "https://encode.fractumseraph.net/"
       --username "DockerUser"
       --workername "ContainerNode"
-      --jobs 1
+      --jobs auto
       # Remove the '#' below to focus on a specific series
       # --series-id 1
       
