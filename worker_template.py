@@ -138,7 +138,7 @@ except ImportError as _e:
 DEFAULT_MANAGER_URL = "https://encode.fractumseraph.net/"
 DEFAULT_USERNAME = "Anonymous"
 DEFAULT_WORKERNAME = f"Node-{int(time.time())}"
-WORKER_VERSION = "3.19.0"
+WORKER_VERSION = "3.20.0"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
@@ -669,21 +669,12 @@ if HAS_TEXTUAL:
             self._col_elapsed = table.add_column("Elapsed",      width=7)
             self._col_done    = table.add_column("Done",         width=6)
             self._col_eta     = table.add_column("ETA",          width=7)
-            for wid in self._worker_ids:
-                # Long worker ids get middle-truncated for display; the row KEY
-                # stays the full id, so updates and lookups are unaffected. The
-                # thread suffix (-1/-2) survives at the end.
-                # Text(), not str: a plain string is parsed as Rich markup, and
-                # anything in [square brackets] silently disappears.
-                table.add_row(Text(_fit_name(self._row_labels[wid], w_worker)), "-", "Starting",
-                              _make_bar(0), "-", "0", "-", key=wid)
+            self._prefix, self._w_worker = _prefix, w_worker
+            self._rows = []
+            self._sync_rows()
             self.title = "Fractum Distributed Worker"
-            url_display = self._manager_url or "no manager"
-            _who = _prefix.rstrip('-')
-            _n = len(self._worker_ids)
-            self.sub_title = (f"v{WORKER_VERSION}"
-                              + (f"  \u2502  {_who}" if _who else "")
-                              + f"  \u2502  {_n} job slot{'s' if _n != 1 else ''}  \u2502  {url_display}")
+            self._sub_n = None
+            self._update_subtitle()
             self.set_interval(0.5, self._tick)
             self.set_interval(0.25, self._check_signals)
             self.set_interval(1.5, self._check_all_done)
@@ -761,11 +752,46 @@ if HAS_TEXTUAL:
         # Periodic refresh
         # ------------------------------------------------------------------
 
+        def _sync_rows(self) -> None:
+            """One table row per job slot; auto jobs adds and retires slots."""
+            table = self._table
+            ids = list(self._worker_ids)
+            for wid in ids:
+                if wid not in self._rows:
+                    # Long worker ids get middle-truncated for display; the row
+                    # KEY stays the full id. Text(), not str: a plain string is
+                    # parsed as Rich markup and [brackets] vanish.
+                    label = wid[len(self._prefix):] if wid.startswith(self._prefix) else wid
+                    table.add_row(Text(_fit_name(label, self._w_worker)), "-", "Starting",
+                                  _make_bar(0), "-", "0", "-", key=wid)
+                    self._rows.append(wid)
+            for wid in list(self._rows):
+                if wid not in ids:
+                    try:
+                        table.remove_row(wid)
+                    except Exception:
+                        pass
+                    self._rows.remove(wid)
+
+        def _update_subtitle(self) -> None:
+            n = len(self._worker_ids)
+            if n == self._sub_n:
+                return
+            self._sub_n = n
+            _who = self._prefix.rstrip('-')
+            slots = (f"jobs: auto, {n} of max {AUTO_JOBS['max']}" if AUTO_JOBS["on"]
+                     else f"{n} job slot{'s' if n != 1 else ''}")
+            self.sub_title = (f"v{WORKER_VERSION}"
+                              + (f"  \u2502  {_who}" if _who else "")
+                              + f"  \u2502  {slots}  \u2502  {self._manager_url or 'no manager'}")
+
         def _tick(self) -> None:
             """Refresh the workers table and stats bar from shared state."""
             table = self._table
             if table is None:
                 return
+            self._sync_rows()
+            self._update_subtitle()
             # A timed finish while a dialog is open: it no longer applies.
             if SHUTDOWN_EVENT.is_set() and isinstance(self.screen, (PauseModal, ScheduleModal)):
                 try:
@@ -774,7 +800,7 @@ if HAS_TEXTUAL:
                     pass
             now = time.time()
 
-            for wid in self._worker_ids:
+            for wid in list(self._rows):
                 d = WORKER_DETAILS.get(wid, {})
                 phase     = d.get("phase", "Starting")
                 pct       = d.get("pct", 0)
@@ -899,7 +925,7 @@ if HAS_TEXTUAL:
                     self._handle_pause_result(choice)
 
         def _check_all_done(self) -> None:
-            if SHUTDOWN_EVENT.is_set() and all(not t.is_alive() for t in self._threads):
+            if SHUTDOWN_EVENT.is_set() and all(not t.is_alive() for t in list(self._threads)):
                 self.exit()
 
         # ------------------------------------------------------------------
@@ -1320,6 +1346,360 @@ def _schedule_loop():
             schedule_tick()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Auto job slots (worker 3.20.0): --jobs auto, the default
+#
+# Start with the slot count that worked last time (1 the first time), then
+# every AUTO_WINDOW_SEC look at the averaged readings: add a slot while the
+# whole machine stays under --target-cpu with room for one more encode and
+# enough free memory; retire one (after its current job) when the machine runs
+# over target, other programs need it, or memory gets tight. Never below 1,
+# never above --max-jobs. Work is never killed by this.
+# ---------------------------------------------------------------------------
+AUTO_JOBS = {"on": False, "max": 1, "target": 90.0, "last": ""}
+AUTO_SAMPLE_SEC = 60
+AUTO_SAMPLES_PER_WINDOW = 5                  # decide on 5-minute averages
+AUTO_HOLD_AFTER_RETIRE = 1800                # no new slot for 30 minutes after one was retired
+AUTO_EST_RAM_PER_ENCODE = 800 * 1024 ** 2    # until measured
+AUTO_RAM_KEEP_FREE = 1536 * 1024 ** 2        # do not add below this much free after the new encode
+AUTO_RAM_LOW = 1024 * 1024 ** 2              # retire a slot below this much free
+_BUSY_PHASES = ("Encoding", "Opening", "DL", "Uploading", "Probe")
+
+try:
+    import psutil as _psutil                 # optional; used when installed (e.g. macOS)
+except Exception:
+    _psutil = None
+
+def _sys_cpu_times():
+    """(busy, total) CPU time counters for the whole machine, or None."""
+    if _psutil is not None:
+        try:
+            t = _psutil.cpu_times()
+            idle = t.idle + getattr(t, 'iowait', 0.0)
+            total = sum(t)
+            return (total - idle, total)
+        except Exception:
+            pass
+    if sys.platform.startswith('linux') or IS_ANDROID:
+        try:
+            with open('/proc/stat') as f:
+                vals = [int(x) for x in f.readline().split()[1:]]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            total = sum(vals[:8])
+            return (total - idle, total)
+        except Exception:
+            return None
+    if platform.system() == 'Windows':
+        try:
+            from ctypes import wintypes
+            idle, kern, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+            if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+                return None
+            v = lambda ft: (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+            total = v(kern) + v(user)          # kernel time includes idle time
+            return (total - v(idle), total)
+        except Exception:
+            return None
+    return None
+
+def _sys_mem():
+    """(total_bytes, available_bytes); either may be None when unknown."""
+    if _psutil is not None:
+        try:
+            m = _psutil.virtual_memory()
+            return (m.total, m.available)
+        except Exception:
+            pass
+    if sys.platform.startswith('linux') or IS_ANDROID:
+        try:
+            info = {}
+            with open('/proc/meminfo') as f:
+                for line in f:
+                    k, v = line.split(':', 1)
+                    info[k] = int(v.split()[0]) * 1024
+            return (info.get('MemTotal'), info.get('MemAvailable'))
+        except Exception:
+            return (None, None)
+    if platform.system() == 'Windows':
+        try:
+            class _MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            ms = _MS(); ms.dwLength = ctypes.sizeof(_MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                return (ms.ullTotalPhys, ms.ullAvailPhys)
+        except Exception:
+            pass
+        return (None, None)
+    try:
+        return (os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES'), None)
+    except Exception:
+        return (None, None)
+
+def _proc_usage(pid):
+    """(cpu_seconds, rss_bytes) of one process, or None."""
+    if _psutil is not None:
+        try:
+            p = _psutil.Process(pid)
+            t = p.cpu_times()
+            return (t.user + t.system, p.memory_info().rss)
+        except Exception:
+            pass
+    if sys.platform.startswith('linux') or IS_ANDROID:
+        try:
+            with open(f'/proc/{pid}/stat') as f:
+                rest = f.read().rsplit(')', 1)[1].split()
+            cpu = (int(rest[11]) + int(rest[12])) / float(os.sysconf("SC_CLK_TCK"))
+            rss = 0
+            with open(f'/proc/{pid}/status') as f:
+                for line in f:
+                    if line.startswith('VmRSS:'):
+                        rss = int(line.split()[1]) * 1024
+            return (cpu, rss)
+        except Exception:
+            return None
+    if platform.system() == 'Windows':
+        try:
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000 | 0x0010, False, pid)   # QUERY_LIMITED_INFORMATION | VM_READ
+            if not h:
+                return None
+            try:
+                c, e, kt, ut = (wintypes.FILETIME() for _ in range(4))
+                if not k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(kt), ctypes.byref(ut)):
+                    return None
+                v = lambda ft: (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+                cpu = (v(kt) + v(ut)) / 1e7
+                class _PMC(ctypes.Structure):
+                    _fields_ = [("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong),
+                                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+                pmc = _PMC(); pmc.cb = ctypes.sizeof(_PMC)
+                rss = pmc.WorkingSetSize if k32.K32GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb) else 0
+                return (cpu, rss)
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return None
+    return None
+
+def auto_default_max(cores=None, total_ram=None):
+    """Default --max-jobs: about half the CPU threads (each SVT-AV1 encode
+    already runs several threads), what memory allows, at most 16."""
+    cores = cores or os.cpu_count() or 1
+    by_cpu = max(1, cores // 2)
+    by_ram = 16
+    if total_ram:
+        by_ram = max(1, int((total_ram - AUTO_RAM_KEEP_FREE) // AUTO_EST_RAM_PER_ENCODE))
+    return max(1, min(16, by_cpu, by_ram))
+
+def auto_decide(window, n, max_jobs, target, prev_over):
+    """One decision from a window of samples. Each sample is a dict:
+    cpu (whole machine, %), ff_cpu (FFmpeg's share, % or None), ff_rss (bytes
+    or None), avail (free bytes or None), encoding (slots encoding),
+    all_busy (every slot working), all_encoding (every slot encoding),
+    jobs (optional: which job each slot was on; a slot is added only when
+    every slot kept the same job through the window, so the numbers are not
+    those of a short audio job or of an encode that has just started).
+    Returns (action, reason, over): action is 'add', 'retire' or None."""
+    if not window:
+        return None, "", prev_over
+    cpu = sum(x["cpu"] for x in window) / len(window)
+    ffs = [x["ff_cpu"] for x in window if x.get("ff_cpu") is not None]
+    ff = sum(ffs) / len(ffs) if ffs else None
+    avails = [x["avail"] for x in window if x.get("avail") is not None]
+    avail = min(avails) if avails else None
+    enc = min(x["encoding"] for x in window)
+    rss_vals = [x["ff_rss"] / max(1, x["encoding"]) for x in window
+                if x.get("ff_rss") and x.get("encoding")]
+    rss_per = max(rss_vals) if rss_vals else AUTO_EST_RAM_PER_ENCODE
+    # Over the target by a margin (5 points, less near 100% so that it can
+    # still be reached; at 100 the CPU alone never retires a slot).
+    over = cpu > target + min(5.0, (100.0 - target) / 2)
+    other = (cpu - ff) if ff is not None else None
+    free_txt = f", {avail / 1024 ** 3:.1f} GB free" if avail is not None else ""
+    if n > 1 and avail is not None and avail < AUTO_RAM_LOW:
+        return "retire", f"memory is low ({avail / 1024 ** 3:.1f} GB free)", over
+    if n > 1 and over and prev_over:
+        if other is not None and other >= 15:
+            why = f"other programs are using {other:.0f}% of the CPU"
+        else:
+            why = f"CPU at {cpu:.0f}%, over the {target:.0f}% target"
+        return "retire", why, over
+    if (not over and n < max_jobs and enc > 0
+            and all(x["all_busy"] and x["all_encoding"] for x in window)
+            and len({x.get("jobs") for x in window}) == 1):
+        per_enc = (ff if ff is not None else cpu) / enc
+        room_cpu = cpu + per_enc <= target
+        room_ram = avail is None or (avail - rss_per) >= AUTO_RAM_KEEP_FREE
+        if room_cpu and room_ram:
+            return "add", f"CPU {cpu:.0f}%{free_txt}", over
+    return None, "", over
+
+class SlotPool:
+    """The worker's job slots. Slots are numbered from 1; a retired slot
+    finishes its current job and stops, and its number is reused later."""
+
+    def __init__(self, start_slot):
+        self._start_slot = start_slot          # start_slot(index, retire_event) -> (worker_id, thread)
+        self.worker_ids = []                   # shared with the TUI / status line
+        self.threads = []
+        self._by_id = {}                       # worker_id -> (index, thread, retire_event)
+        self._lock = threading.Lock()
+
+    def add(self):
+        with self._lock:
+            used = {v[0] for v in self._by_id.values()}
+            idx = 1
+            while idx in used:
+                idx += 1
+            ev = threading.Event()
+            wid, t = self._start_slot(idx, ev)
+            self._by_id[wid] = (idx, t, ev)
+            self.worker_ids.append(wid)
+            self.threads.append(t)
+            ENC_USAGE["slots"] = self.active_count_locked()
+            return wid
+
+    def active_count_locked(self):
+        return sum(1 for (_i, t, ev) in self._by_id.values() if t.is_alive() and not ev.is_set())
+
+    def active(self):
+        with self._lock:
+            return [w for w, (_i, t, ev) in self._by_id.items() if t.is_alive() and not ev.is_set()]
+
+    def retire_one(self):
+        """Retire the highest-numbered working slot, preferring an idle one."""
+        with self._lock:
+            live = [(i, w) for w, (i, t, ev) in self._by_id.items() if t.is_alive() and not ev.is_set()]
+            if len(live) <= 1:
+                return None
+            idle = [(i, w) for i, w in live
+                    if (WORKER_DETAILS.get(w) or {}).get("phase") not in _BUSY_PHASES]
+            _i, wid = max(idle or live)
+            self._by_id[wid][2].set()
+            ENC_USAGE["slots"] = self.active_count_locked()
+            return wid
+
+    def retiring(self):
+        """Slots told to stop that are still finishing their last job."""
+        with self._lock:
+            return sum(1 for (_i, t, ev) in self._by_id.values() if ev.is_set() and t.is_alive())
+
+    def reap(self):
+        """Forget slots that were retired and have stopped."""
+        with self._lock:
+            for wid, (_i, t, ev) in list(self._by_id.items()):
+                if ev.is_set() and not t.is_alive():
+                    del self._by_id[wid]
+                    if wid in self.worker_ids:
+                        self.worker_ids.remove(wid)
+                    if t in self.threads:
+                        self.threads.remove(t)
+
+def _auto_jobs_loop(pool, on_change=None):
+    """Sample the machine every AUTO_SAMPLE_SEC and act on window averages."""
+    cores = os.cpu_count() or 1
+    prev_sys = _sys_cpu_times()
+    prev_proc = {}
+    prev_t = time.time()
+    window, prev_over = [], False
+    hold_until = 0.0
+    while not SHUTDOWN_EVENT.wait(AUTO_SAMPLE_SEC):
+        pool.reap()
+        now = time.time()
+        cur_sys = _sys_cpu_times()
+        dt = max(1e-6, now - prev_t)
+        cpu = None
+        if prev_sys and cur_sys and cur_sys[1] > prev_sys[1]:
+            cpu = 100.0 * (cur_sys[0] - prev_sys[0]) / (cur_sys[1] - prev_sys[1])
+        ff_cpu, ff_rss, cur_proc = 0.0, 0, {}
+        known = True
+        with PROC_LOCK:
+            pids = [p.pid for p in ACTIVE_PROCS.values() if p.poll() is None]
+        for pid in pids:
+            u = _proc_usage(pid)
+            if u is None:
+                known = False
+                continue
+            cur_proc[pid] = u[0]
+            ff_rss += u[1]
+            if pid in prev_proc:
+                ff_cpu += max(0.0, u[0] - prev_proc[pid])
+        prev_sys, prev_proc, prev_t = cur_sys, cur_proc, now
+        if (cpu is None or PAUSE_REQUESTED or not schedule_window_open()
+                or pool.retiring()):
+            # Nothing meaningful to measure (or a retired slot is still
+            # finishing, and its encode would blur the numbers).
+            window = []
+            continue
+        active = pool.active()
+        phases = [(WORKER_DETAILS.get(w) or {}).get("phase") for w in active]
+        window.append({
+            "cpu": cpu,
+            "ff_cpu": (100.0 * ff_cpu / dt / cores) if known else None,
+            "ff_rss": ff_rss if known else None,
+            "avail": _sys_mem()[1],
+            "encoding": sum(1 for ph in phases if ph == "Encoding"),
+            "all_busy": all(ph in _BUSY_PHASES for ph in phases),
+            "all_encoding": all(ph == "Encoding" for ph in phases),
+            "jobs": frozenset((w, (WORKER_DETAILS.get(w) or {}).get("job_start")) for w in active),
+        })
+        if len(window) < AUTO_SAMPLES_PER_WINDOW:
+            continue
+        n = len(active)
+        action, why, prev_over = auto_decide(window, n, AUTO_JOBS["max"], AUTO_JOBS["target"], prev_over)
+        window = []
+        if action == "add" and time.time() < hold_until:
+            action = None                      # it just gave a slot up: don't flip-flop
+        if action == "add":
+            pool.add()
+            AUTO_JOBS["last"] = f"{n} -> {n + 1} ({why})"
+            safe_print(f"[*] Auto jobs: {n} -> {n + 1} ({why}).")
+        elif action == "retire":
+            if pool.retire_one():
+                hold_until = time.time() + AUTO_HOLD_AFTER_RETIRE
+                AUTO_JOBS["last"] = f"{n} -> {n - 1} ({why})"
+                safe_print(f"[*] Auto jobs: {n} -> {n - 1} after its current job ({why}).")
+        if action and on_change:
+            try:
+                on_change(len(pool.active()))
+            except Exception:
+                pass
+
+# Encodes run at low priority, so they use only CPU time other programs
+# leave free: someone working on the machine barely notices them, and an idle
+# machine encodes as fast as before. (Auto jobs also sees the difference: the
+# other programs' share then shows up, and it gives a slot back.)
+_WIN_BELOW_NORMAL = 0x00004000          # BELOW_NORMAL_PRIORITY_CLASS
+ENCODE_NICE = 10
+
+def _low_priority(proc):
+    """Lower a just-started FFmpeg's priority (Linux, macOS, Android). Popen
+    returns once the program is running, before FFmpeg has opened its source
+    and started its encoder threads, which inherit the setting."""
+    if platform.system() == 'Windows' or not hasattr(os, 'setpriority'):
+        return
+    try:
+        os.setpriority(os.PRIO_PROCESS, proc.pid, ENCODE_NICE)
+    except Exception:
+        pass
+    # FFmpeg runs in its own session, and Linux desktops group scheduling by
+    # session ("autogroup"), where a process's nice value counts only inside
+    # its group. Lower the group too.
+    try:
+        with open(f'/proc/{proc.pid}/autogroup', 'w') as f:
+            f.write(str(ENCODE_NICE))
+    except Exception:
+        pass
 
 def _finish_proc(proc, timeout=15):
     """Stop (if still running), reap and close an ffmpeg started with a stdout
@@ -2370,6 +2750,8 @@ def _jobs_hint():
     machine's CPU idle, return a one-line note that more job slots are possible.
     Based on measured ffmpeg CPU time, not on the core count alone."""
     cores = os.cpu_count() or 1
+    if AUTO_JOBS["on"]:
+        return None                       # auto mode adjusts the slots itself
     with STATS_LOCK:
         if ENC_USAGE["hinted"] or ENC_USAGE["n"] < 3 or ENC_USAGE["wall"] < 1200:
             return None
@@ -3386,7 +3768,7 @@ def _ensure_temp_writable(temp_dir):
     except OSError as e:
         return None, str(e)
 
-def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=False, series_id=None, watermark=False, max_size_mb=0, local_source_dir=None, no_chunks=False, wallet=None):
+def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=False, series_id=None, watermark=False, max_size_mb=0, local_source_dir=None, no_chunks=False, wallet=None, retire_event=None):
     global UPDATE_AVAILABLE
     log(worker_id, "Thread active.")
     # Self-heal the temp dir (sudo leftovers, mangled modes, root-owned dirs —
@@ -3775,11 +4157,12 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                 except OSError: pass
             popen_kwargs = {}
             if platform.system() == 'Windows':
-                popen_kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
+                popen_kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | _WIN_BELOW_NORMAL
             else:
                 popen_kwargs['start_new_session'] = True
             proc = subprocess.Popen(cmd + (slice_args or []), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', **popen_kwargs)
+            _low_priority(proc)
             assert proc.stdout is not None
             with PROC_LOCK: ACTIVE_PROCS[worker_id] = proc
 
@@ -4010,6 +4393,11 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
     while not SHUTDOWN_EVENT.is_set():
         if PAUSE_REQUESTED:
              time.sleep(1); continue
+        if retire_event is not None and retire_event.is_set():
+            # Auto jobs retired this slot: its last job is done; stop here.
+            update_status("Retired")
+            log(worker_id, "Slot retired by auto jobs.")
+            break
         if not schedule_window_open():
             # Outside the daily window (or before a start time): the work in
             # hand has finished; take nothing new until the window opens.
@@ -4222,12 +4610,13 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
 
                     _r_popen_kw = {}
                     if platform.system() == 'Windows':
-                        _r_popen_kw['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
+                        _r_popen_kw['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | _WIN_BELOW_NORMAL
                     else:
                         _r_popen_kw['start_new_session'] = True
                     _r_rem = subprocess.Popen(
                         _r_rem_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', **_r_popen_kw)
+                    _low_priority(_r_rem)
                     assert _r_rem.stdout is not None
                     with PROC_LOCK: ACTIVE_PROCS[worker_id] = _r_rem
                     _r_last_rep = 0
@@ -4801,11 +5190,12 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
 
                     popen_kwargs = {}
                     if platform.system() == 'Windows':
-                        popen_kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
+                        popen_kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | _WIN_BELOW_NORMAL
                     else:
                         popen_kwargs['start_new_session'] = True
 
                     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', **popen_kwargs)
+                    _low_priority(proc)
                     assert proc.stdout is not None
                     watch.attach(proc)
 
@@ -5089,7 +5479,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
 def _grace_join(threads, seconds):
     """Give worker threads a few seconds to tell the manager they stopped."""
     deadline = time.time() + seconds
-    for t in threads:
+    for t in list(threads):
         left = deadline - time.time()
         if left <= 0: break
         try: t.join(timeout=left)
@@ -5216,16 +5606,43 @@ def run_worker(args):
         set_schedule(_sched[0], _sched[1])
     threading.Thread(target=_schedule_loop, daemon=True, name="schedule").start()
 
-    num_jobs = args.jobs if args.jobs > 0 else 1
-    if num_jobs > 32: num_jobs = 32
+    # --jobs auto (the default) or a fixed number.
+    auto_jobs = (str(args.jobs).strip().lower() in ("", "auto", "0"))
+    if auto_jobs:
+        _total_ram = _sys_mem()[0]
+        AUTO_JOBS["on"] = True
+        AUTO_JOBS["max"] = max(1, min(32, getattr(args, 'max_jobs', None) or auto_default_max(None, _total_ram)))
+        AUTO_JOBS["target"] = float(max(10, min(100, getattr(args, 'target_cpu', None) or 90)))
+        try:
+            _last = int(saved_config.get("auto_jobs", 1))
+        except (TypeError, ValueError):
+            _last = 1
+        # A slot folder holding a half-finished encode is resumed only by
+        # that slot, so start at least that many.
+        _resume_slots = 0
+        try:
+            for _d in os.listdir('.'):
+                _m = re.fullmatch(re.escape(f"temp_encode_{base_workername}_") + r"(\d+)", _d)
+                if _m and _load_resume_checkpoints(_d):
+                    _resume_slots = max(_resume_slots, int(_m.group(1)))
+        except Exception:
+            pass
+        num_jobs = max(1, min(AUTO_JOBS["max"], max(_last, _resume_slots)))
+        print(f"[*] Jobs: auto, starting with {num_jobs} (max {AUTO_JOBS['max']}, "
+              f"target CPU {AUTO_JOBS['target']:.0f}%).")
+    else:
+        try:
+            num_jobs = int(args.jobs)
+        except (TypeError, ValueError):
+            print(f"[!] --jobs must be a number or 'auto' (got {args.jobs!r}); using auto.")
+            num_jobs = 1
+        num_jobs = max(1, min(32, num_jobs))
     ENC_USAGE["slots"] = num_jobs
     
     if not EMBEDDED:
         signal.signal(signal.SIGINT, signal_handler)
         signal.signal(signal.SIGTERM, signal_handler)
     
-    threads = []
-    worker_ids = []
     _force_tui = getattr(args, 'force_tui', False)
 
     use_tui = HAS_TEXTUAL and (not getattr(args, 'no_tui', False) or _force_tui)
@@ -5239,7 +5656,7 @@ def run_worker(args):
         _no_terminal = True
     if use_tui and _no_terminal and not _force_tui:
         use_tui = False
-    single_mode = (num_jobs == 1) and not use_tui
+    single_mode = (num_jobs == 1) and not use_tui and not auto_jobs
 
     # Initialize per-worker detail state and session stats
     global WORKER_DETAILS, SESSION_STATS
@@ -5252,16 +5669,37 @@ def run_worker(args):
     if args.series_id:
         print(f"[*] SERIES ID ACTIVE: Processing Series #{args.series_id}")
 
-    for i in range(num_jobs):
-        worker_id = f"{username}-{base_workername}-{i+1}"
-        worker_ids.append(worker_id)
+    def _start_slot(idx, retire_event):
+        worker_id = f"{username}-{base_workername}-{idx}"
         WORKER_DETAILS[worker_id] = {"file": "-", "phase": "Starting", "pct": 0, "job_start": 0.0, "jobs_done": 0, "jobs_failed": 0}
-        temp_dir = f"./temp_encode_{base_workername}_{i+1}"
-
-        t = threading.Thread(target=worker_task, args=(worker_id, manager_url, temp_dir, quota_tracker, single_mode, args.series_id, args.watermark, args.max_size_mb, getattr(args, 'local_source', None), getattr(args, 'no_chunks', False), getattr(args, 'wallet', None)))
+        temp_dir = f"./temp_encode_{base_workername}_{idx}"
+        t = threading.Thread(target=worker_task, args=(worker_id, manager_url, temp_dir, quota_tracker, single_mode, args.series_id, args.watermark, args.max_size_mb, getattr(args, 'local_source', None), getattr(args, 'no_chunks', False), getattr(args, 'wallet', None)),
+                             kwargs={"retire_event": retire_event})
         t.daemon = True
         t.start()
-        threads.append(t)
+        return worker_id, t
+
+    pool = SlotPool(_start_slot)
+    worker_ids = pool.worker_ids          # shared lists: the TUI and status line follow changes
+    threads = pool.threads
+    for _ in range(num_jobs):
+        pool.add()
+
+    if auto_jobs:
+        def _remember_slots(n):
+            # Start there next time (worker_config.json).
+            try:
+                cfg = {}
+                if os.path.exists(config_file):
+                    with open(config_file) as f:
+                        cfg = json.load(f) or {}
+                cfg["auto_jobs"] = int(n)
+                with open(config_file, 'w') as f:
+                    json.dump(cfg, f, indent=4)
+            except Exception:
+                pass
+        threading.Thread(target=_auto_jobs_loop, args=(pool, _remember_slots), daemon=True,
+                         name="auto-jobs").start()
 
     if not single_mode and not use_tui:
         monitor_t = threading.Thread(target=monitor_status_loop, args=(worker_ids,))
@@ -5363,7 +5801,7 @@ def run_worker(args):
                 continue
             if not PAUSE_REQUESTED:
                 all_dead = True
-                for t in threads:
+                for t in list(threads):
                     if t.is_alive(): all_dead = False; break
                 if all_dead: break
                 # Draining ("Finish", or an update) waits for the active work,
@@ -5492,7 +5930,7 @@ def run_worker(args):
         # survives the execv and keeps writing its output file while the
         # restarted worker reuses the same temp dir — a corrupt upload.
         SHUTDOWN_EVENT.set()
-        for t in threads:
+        for t in list(threads):
             t.join(timeout=60)
         kill_processes()
         time.sleep(1)  # let the OS reap terminated ffmpeg children
@@ -5525,7 +5963,15 @@ def build_arg_parser():
     parser.add_argument("--manager", default=DEFAULT_MANAGER_URL)
     parser.add_argument("--username", default=DEFAULT_USERNAME)
     parser.add_argument("--workername", default=DEFAULT_WORKERNAME)
-    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--jobs", default="auto", metavar="N|auto",
+                        help="Encodes at once: a number, or 'auto' (default) to start with what worked last "
+                             "time and adjust to the machine's CPU and memory while running")
+    parser.add_argument("--max-jobs", type=int, default=None, metavar="N",
+                        help="With --jobs auto: never run more than N at once (default: about half the "
+                             "CPU threads, limited by memory, at most 16)")
+    parser.add_argument("--target-cpu", type=int, default=None, metavar="PERCENT",
+                        help="With --jobs auto: keep the whole machine's CPU use around this (default 90; "
+                             "e.g. 70 for a cooler, quieter machine you also use)")
     parser.add_argument("--series-id", default=None, help="Process only specific Series ID")
     parser.add_argument("--secret", default=None, help="Manually set worker secret token")
     parser.add_argument("--daily-quota", type=float, default=0, help="Daily download limit in GB (0 = unlimited)")

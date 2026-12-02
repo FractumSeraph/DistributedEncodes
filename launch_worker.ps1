@@ -104,4 +104,4 @@ try {
 # --- 5. Launch Worker ---
 # This opens the worker in a standard console window and closes the launcher.
 $CurrentDir = Get-Location
-Start-Process python -ArgumentList "worker.py --manager $ManagerUrl --jobs 1" -WorkingDirectory $CurrentDir
+Start-Process python -ArgumentList "worker.py --manager $ManagerUrl --jobs auto" -WorkingDirectory $CurrentDir

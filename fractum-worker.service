@@ -17,10 +17,10 @@ Group=pi
 # worker name live here too, so keep it the same between runs.
 WorkingDirectory=/home/pi/FractumWorker
 
-# CHANGE: --manager, --username, --workername and --jobs.
+# CHANGE: --manager, --username, --workername and --jobs (auto, or a fixed number).
 # -u keeps output unbuffered so it reaches the journal immediately.
 # --no-tui: there is no terminal under systemd.
-ExecStart=/usr/bin/python3 -u worker.py --no-tui --manager "https://encode.fractumseraph.net/" --username "pi" --workername "pi" --jobs 1
+ExecStart=/usr/bin/python3 -u worker.py --no-tui --manager "https://encode.fractumseraph.net/" --username "pi" --workername "pi" --jobs auto
 
 # Only needed when worker.py did not come from the manager's /dl/worker
 # (that copy already carries the token), e.g. when running from a git clone:

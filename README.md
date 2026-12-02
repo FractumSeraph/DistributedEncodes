@@ -30,7 +30,9 @@ Encoded output is intended for [https://vsv.fractumseraph.net/](https://vsv.frac
 | `--manager URL` | configured default | URL of the manager server |
 | `--username NAME` | `Anonymous` | Display name for the scoreboard |
 | `--workername NAME` | `Node-<timestamp>` | Identifier for this machine |
-| `--jobs N` | `1` | Number of parallel encode threads |
+| `--jobs N\|auto` | `auto` | Job slots (videos or chunks encoded at once). `auto` starts with one and adds or retires slots to suit the machine (see *Auto jobs* below); a number keeps exactly that many |
+| `--max-jobs N` | about half the CPU threads, limited by memory, at most 16 | Auto jobs: never run more slots than this |
+| `--target-cpu PCT` | `90` | Auto jobs: add slots only while total CPU use stays under this, counting other programs |
 | `--series-id N` | *(all)* | Lock this worker to a specific series |
 | `--secret TOKEN` | `$WORKER_SECRET` env | Override the auth token |
 | `--daily-quota GB` | `0` (unlimited) | Cap total data downloaded per day |
@@ -47,6 +49,19 @@ Encoded output is intended for [https://vsv.fractumseraph.net/](https://vsv.frac
 | `--start-at HH:MM` | *(none)* | Take work only from this local time on. With `--stop-at`: a daily window; without it: idle until then, then work normally |
 
 The `WORKER_SECRET` environment variable is the preferred way to pass the auth token.
+
+**Auto jobs** (worker 3.20.0+, the default). One SVT-AV1 encode often cannot keep every core busy, and how many encodes a machine can run at once depends on its cores, its memory and whatever else it is doing. With `--jobs auto` the worker works this out itself:
+
+- It measures the whole machine's CPU and free memory every minute, and decides every 5 minutes.
+- **Adding a slot:** only when every slot is busy encoding, the CPU would stay under `--target-cpu` (90%) with one more encode (judged from what one encode uses on this machine), at least 1.5 GB of memory would be left free, and `--max-jobs` is not reached. A new slot starts with downloading, so slots are added one at a time.
+- **Giving way:** when the CPU stays above the target (plus 5%) for two decisions in a row, for example because you started a game or a compile, one slot is retired. When less than 1 GB of memory is free, one is retired at once. A retired slot finishes the job in hand first (nothing is thrown away), and it never goes below one slot.
+- Paused time, time outside the timer's window and idle slots (no work from the manager) are not counted.
+- Changes are logged, e.g. `[*] Auto jobs: 2 -> 3 (CPU 48%, 9.1 GB free).` The TUI's title shows `jobs: auto, 3 of max 8`.
+- The last count is saved in `worker_config.json` and the next run starts there (or with as many slots as there are partial encodes to resume), so it does not ramp up from one every time.
+
+Encodes also run at **low priority** (worker 3.20.0+, with or without auto jobs: `nice 10` on Linux, macOS and Android, *below normal* on Windows), so programs you are using get the CPU first and an idle machine encodes as fast as before.
+
+Use `--jobs N` for a fixed number, for example on a machine you want to leave mostly free (`--jobs 1`), or `--target-cpu 60` to keep auto mode further from full load.
 
 **Which FFmpeg the worker uses.** On Windows and Linux, on x64 and ARM64 (including native Windows-on-ARM builds), the worker keeps its own copy of the newest FFmpeg *release* build from BtbN, unless an FFmpeg already on the machine is just as good (see below). New FFmpeg releases often encode faster or better, and builds found on a machine vary (development snapshots, old distro packages, different HTTPS libraries; one such build hung on every source it opened).
 
@@ -94,7 +109,7 @@ services:
       --manager "https://encode.fractumseraph.net/"
       --username "DockerUser"
       --workername "DockerNode"
-      --jobs 1
+      --jobs auto
       --no-tui
 ```
 
@@ -107,10 +122,10 @@ services:
 Installs FFmpeg and Python (the only step that uses `sudo`), then starts the worker as your own user in `~/FractumWorker`. Re-running the same line later picks up that folder again, including the saved worker name and any partial encode. Set `FRACTUM_DIR` to use a different folder.
 
 ```bash
-curl -s "https://encode.fractumseraph.net/install?username=YourName&workername=LinuxNode&jobs=1" | bash
+curl -s "https://encode.fractumseraph.net/install?username=YourName&workername=LinuxNode" | bash
 ```
 
-Append `&series_id=X` to focus on a specific series.
+The worker picks its number of job slots itself (*Auto jobs*). Append `&jobs=N` for a fixed number, or `&series_id=X` to focus on a specific series.
 
 ---
 
@@ -125,7 +140,7 @@ irm https://encode.fractumseraph.net/install/windows | iex
 The script asks for a username and a worker name (press Enter to use the computer's name), installs Python 3.11 per-user if it is missing, downloads the worker into `%USERPROFILE%\FractumWorker`, and starts it. The worker's own FFmpeg build (~130 MB) and the TUI library are fetched automatically on first run.
 
 - Re-run the same line any time to update and restart the worker — the identity saved in `worker_config.json` is reused, so it only asks once.
-- Append `?jobs=2` or `?series_id=X` (combine with `&`) to the URL to run more parallel jobs or focus on one series.
+- The worker picks its number of job slots itself (*Auto jobs*). Append `?jobs=2` for a fixed number, or `?series_id=X` to focus on one series (combine with `&`).
 
 <details>
 <summary><b>Manual setup</b> (if you'd rather not pipe a script into your shell)</summary>
@@ -144,7 +159,7 @@ The script asks for a username and a worker name (press Enter to use the compute
 
 4. **Run it:**
    ```powershell
-   python worker.py --manager "https://encode.fractumseraph.net/" --username "MyName" --workername "MyPC" --jobs 1
+   python worker.py --manager "https://encode.fractumseraph.net/" --username "MyName" --workername "MyPC"
    ```
 
    > The worker downloads its own FFmpeg build (~130 MB) on first run, even if another FFmpeg is installed (see "Which FFmpeg the worker uses" above).
@@ -387,7 +402,7 @@ Every video uses the same CRF. (Older workers chose 63 or 57 from a per-job cont
 
 ## Chunked Encoding (many workers, one video)
 
-By default the manager splits long videos into **chunks** of at most `CHUNK_DURATION_SEC` seconds (the shipped config uses 120s) so that multiple workers — or multiple cores on one machine via `--jobs N` — encode a *single* video in parallel, instead of each worker grabbing a different video. The swarm finishes one file at a time.
+By default the manager splits long videos into **chunks** of at most `CHUNK_DURATION_SEC` seconds (the shipped config uses 120s) so that multiple workers — or several job slots on one machine (`--jobs`) — encode a *single* video in parallel, instead of each worker grabbing a different video. The swarm finishes one file at a time.
 
 **How it works:**
 
