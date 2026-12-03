@@ -53,6 +53,11 @@ DB_BACKUP_ENABLED = True
 DB_BACKUP_DIR = "db_backups"
 DB_BACKUP_INTERVAL_HOURS = 12
 DB_BACKUP_RETENTION = 10
+# Also keep one backup per hour for this many hours and one per day for this
+# many days (a backup is then taken hourly). Each backup is checked before it
+# counts. Set both to 0 to keep only the newest DB_BACKUP_RETENTION.
+DB_BACKUP_KEEP_HOURLY = 12
+DB_BACKUP_KEEP_DAILY = 7
 
 # ==============================================================================
 # MANAGER AUTO-UPDATE
