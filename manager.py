@@ -145,6 +145,13 @@ try:
         from config import DB_BACKUP_RETENTION
     except ImportError:
         DB_BACKUP_RETENTION = 10
+    # Refuse to copy a database that looks wiped over a good one (RAM->disk
+    # sync, start-up recovery, timestamped backups). Set False in config.py
+    # only while deliberately removing most of the jobs table by hand.
+    try:
+        from config import DB_SHRINK_GUARD
+    except ImportError:
+        DB_SHRINK_GUARD = True
 
     # Self-update from git: pull origin/<branch> on a schedule and restart
     # into the new code, so updates don't need a manual login+pull+restart.
@@ -277,11 +284,21 @@ _BANNED_CACHE_LOCK = threading.Lock()
 # ADVANCED DATABASE HANDLER (RAM/DISK)
 # ==============================================================================
 
+# The wipe guard only speaks up when the copy about to be replaced holds at
+# least this many jobs and the copy replacing it holds under this share of them.
+DB_SHRINK_GUARD_MIN_JOBS = 100
+DB_SHRINK_GUARD_RATIO = 0.5
+
 class DatabaseHandler:
     def __init__(self, disk_path, mode):
         self.disk_path = os.path.abspath(disk_path)
         self.mode = mode
         self.active_db_path = self.disk_path
+        self._sync_refusals = 0
+        self._heal_lock = threading.Lock()
+        self._heal_failed_at = 0.0
+        self.heals = 0                 # times the RAM copy was reloaded while running
+        self.last_sync_ok = 0.0        # time of the last RAM->disk sync that was written
         
         # Determine RAM path based on OS
         if self.mode == 'ram':
@@ -320,7 +337,17 @@ class DatabaseHandler:
                 if os.path.exists(ram_wal):
                     ram_mtime = max(ram_mtime, os.path.getmtime(ram_wal))
 
-            if ram_mtime > os.path.getmtime(self.disk_path) + 1:
+            ram_is_newer = ram_mtime > os.path.getmtime(self.disk_path) + 1
+            if ram_is_newer:
+                problem = self._copy_problem(self.ram_path, self.disk_path)
+                if problem:
+                    # Newer, but wiped: recovering it would destroy the disk
+                    # copy. Keep it aside for inspection and load from disk.
+                    print(f"[!!!] DB Mode: surviving RAM copy is newer than disk but looks wiped — {problem}. "
+                          "Ignoring it and loading the disk copy.")
+                    self._set_aside(self.ram_path)
+                    ram_is_newer = False
+            if ram_is_newer:
                 print("[!] DB Mode: surviving RAM copy is newer than disk — recovering it to disk.")
                 try:
                     # Opening the RAM DB replays its -wal, so the backup below
@@ -355,31 +382,232 @@ class DatabaseHandler:
             except:
                 pass
 
-    def sync_to_disk(self):
-        """Safely backups RAM DB to Disk using SQLite Backup API."""
-        if self.mode != 'ram': return
-        
-        # Don't grab the main lock; backup API handles concurrency well enough
+    # --- Wipe guard ----------------------------------------------------------
+    # /dev/shm is not durable while the manager runs. On 2026-12-02 systemd-
+    # logind (RemoveIPC) deleted the RAM database when the service user's last
+    # login session ended. The next request re-created it as an EMPTY file and
+    # the minute sync below copied that emptiness over the only good copy on
+    # disk. Nothing here may replace a database with one that looks wiped.
+
+    @staticmethod
+    def _open_readonly(path):
+        """Open an existing database; unlike sqlite3.connect(path) this raises
+        instead of creating an empty file when the database is gone."""
+        uri = 'file:' + quote(os.path.abspath(path).replace(os.sep, '/')) + '?mode=ro'
+        return sqlite3.connect(uri, uri=True, timeout=60)
+
+    @staticmethod
+    def _count_jobs(conn):
+        """Rows in the jobs table, or None when the database has no such table."""
         try:
-            source_conn = sqlite3.connect(self.active_db_path)
+            cur = conn.execute("SELECT COUNT(*) FROM jobs")
+            try:
+                return cur.fetchone()[0]
+            finally:
+                cur.close()
+        except sqlite3.Error:
+            return None
+
+    @staticmethod
+    def _shrink_problem(src_jobs, dst_jobs, allow_shrink=False):
+        """Why a database with src_jobs job rows must not replace one with
+        dst_jobs — or None when it may. A source without a jobs table is never
+        acceptable; allow_shrink only waives the row-count comparison."""
+        if not DB_SHRINK_GUARD:
+            return None
+        if src_jobs is None:
+            return "it has no jobs table"
+        if (not allow_shrink and dst_jobs is not None and dst_jobs >= DB_SHRINK_GUARD_MIN_JOBS
+                and src_jobs < dst_jobs * DB_SHRINK_GUARD_RATIO):
+            return f"it holds {src_jobs} jobs but the copy it would replace holds {dst_jobs}"
+        return None
+
+    def _copy_problem(self, src_path, dst_path=None):
+        """_shrink_problem for two database files; opens both read-only."""
+        counts = []
+        for path in (src_path, dst_path):
+            count = None
+            if path and os.path.isfile(path) and os.path.getsize(path) > 0:
+                try:
+                    conn = self._open_readonly(path)
+                    try:
+                        count = self._count_jobs(conn)
+                    finally:
+                        conn.close()
+                except Exception:
+                    count = None
+            counts.append(count)
+        return self._shrink_problem(counts[0], counts[1])
+
+    def live_copy_problem(self):
+        """Why the live database must not be copied anywhere durable, or None."""
+        if self.mode == 'ram':
+            return self._copy_problem(self.active_db_path, self.disk_path)
+        return self._copy_problem(self.active_db_path)
+
+    def _set_aside(self, path):
+        """Best effort: keep a rejected database beside the disk copy (one file,
+        replaced each time) so nothing is destroyed without a trace."""
+        aside = self.disk_path + '.rejected_ram'
+        try:
+            for stale in (aside, aside + '-wal', aside + '-shm'):
+                if os.path.exists(stale): os.remove(stale)
+            src = self._open_readonly(path)
+            dst = sqlite3.connect(aside)
+            try:
+                with dst:
+                    src.backup(dst)
+            finally:
+                dst.close(); src.close()
+            print(f"[*] Rejected RAM copy kept at {aside}")
+        except Exception as e:
+            print(f"[!] Could not keep the rejected RAM copy ({e}).")
+
+    def _sync_refused(self, problem):
+        self._sync_refusals += 1
+        # Once, then every 10th time (the sync runs every minute).
+        if self._sync_refusals == 1 or self._sync_refusals % 10 == 0:
+            print(f"[!!!] DB SYNC REFUSED ({self._sync_refusals}x): the live database {self.active_db_path} "
+                  f"looks wiped — {problem}. The disk copy {self.disk_path} was NOT overwritten. "
+                  f"Restart the manager to reload the disk copy, or restore a backup from {DB_BACKUP_DIR}/.")
+
+    def sync_to_disk(self, allow_shrink=False):
+        """Safely backups RAM DB to Disk using SQLite Backup API.
+
+        Refuses when the RAM copy looks wiped (see _shrink_problem). Pass
+        allow_shrink=True right after removing many jobs on purpose.
+        Returns True when the disk copy was written."""
+        if self.mode != 'ram': return False
+
+        if DB_SHRINK_GUARD and not os.path.isfile(self.active_db_path):
+            # Gone while we run: reload it from disk (nothing to sync yet).
+            if not self._heal_ram("the RAM database file is missing"):
+                self._sync_refused("the file is missing")
+            return False
+
+        # Don't grab the main lock; backup API handles concurrency well enough
+        source_conn = dest_conn = None
+        try:
+            if DB_SHRINK_GUARD:
+                # Read-only: if the RAM file vanishes right now this raises
+                # instead of creating an empty database to copy from.
+                source_conn = self._open_readonly(self.active_db_path)
+            else:
+                source_conn = sqlite3.connect(self.active_db_path)
             dest_conn = sqlite3.connect(self.disk_path)
-            
+
+            src_jobs = self._count_jobs(source_conn)
+            dst_jobs = self._count_jobs(dest_conn)
+            problem = self._shrink_problem(src_jobs, dst_jobs, allow_shrink)
+            if problem:
+                if src_jobs is None and dst_jobs is not None:
+                    # An empty database where the live one should be (something
+                    # re-created the file): the disk copy is the good one.
+                    source_conn.close(); source_conn = None
+                    dest_conn.close(); dest_conn = None
+                    if self._heal_ram("the RAM database has no jobs table"):
+                        return False
+                self._sync_refused(problem)
+                return False
+
             with source_conn:
                 source_conn.backup(dest_conn)
-            
-            dest_conn.close()
-            source_conn.close()
+            self._sync_refusals = 0
+            self.last_sync_ok = time.time()
+            return True
         except Exception as e:
             print(f"[!] DB Sync Failed: {e}")
+            return False
+        finally:
+            for _conn in (dest_conn, source_conn):
+                try:
+                    if _conn is not None: _conn.close()
+                except Exception:
+                    pass
 
     def _background_sync_loop(self):
         while True:
             time.sleep(60) # Sync every 60 seconds
             self.sync_to_disk()
 
+    def _heal_ram(self, why):
+        """The RAM database is gone (or empty) while the manager runs: load the
+        disk copy again, which is at most a minute old. Returns True when the
+        RAM copy was replaced. Never called for a database that merely shrank."""
+        if self.mode != 'ram' or not DB_SHRINK_GUARD:
+            return False
+        with self._heal_lock:
+            # Another request may have healed it while we waited.
+            if os.path.isfile(self.ram_path) and why.endswith("is missing"):
+                return True
+            if time.time() - self._heal_failed_at < 10:
+                return False
+            tmp = self.ram_path + '.heal'
+            try:
+                src = self._open_readonly(self.disk_path)
+                try:
+                    disk_jobs = self._count_jobs(src)
+                    if disk_jobs is None:
+                        raise RuntimeError("the disk copy has no jobs table either")
+                    for stale in (tmp, tmp + '-wal', tmp + '-shm'):
+                        if os.path.exists(stale): os.remove(stale)
+                    # The backup API reads a consistent copy even if a sync is
+                    # writing the disk file at this moment.
+                    dst = sqlite3.connect(tmp)
+                    try:
+                        with dst:
+                            src.backup(dst)
+                    finally:
+                        dst.close()
+                finally:
+                    src.close()
+                # Old -wal/-shm files belong to the lost database and must not
+                # be replayed against the new one.
+                for side in (self.ram_path + '-wal', self.ram_path + '-shm'):
+                    try:
+                        if os.path.exists(side): os.remove(side)
+                    except OSError:
+                        pass
+                os.replace(tmp, self.ram_path)
+                try:
+                    os.chmod(self.ram_path, 0o666)
+                except Exception:
+                    pass
+                self.heals += 1
+                self._sync_refusals = 0
+                msg = (f"DB RELOADED FROM DISK: {why}. Loaded {self.disk_path} ({disk_jobs} jobs); "
+                       "changes since its last sync (up to a minute) are lost.")
+            except Exception as e:
+                self._heal_failed_at = time.time()
+                print(f"[!!!] The RAM database could not be reloaded from disk ({why}): {e}")
+                try:
+                    if os.path.exists(tmp): os.remove(tmp)
+                except OSError:
+                    pass
+                return False
+        print(f"[!!!] {msg}")
+        _log = globals().get('log_event')
+        if _log:
+            try:
+                _log("ERROR", msg)
+            except Exception:
+                pass
+        return True
+
     def get_connection(self):
         """Returns a connection to the currently active DB (RAM or Disk)."""
-        conn = sqlite3.connect(self.active_db_path, timeout=60)
+        if self.mode == 'ram' and DB_SHRINK_GUARD:
+            # /dev/shm is not durable while we run (see the wipe guard above).
+            # A missing file is reloaded from disk, and the connection is
+            # opened without "create": sqlite3.connect(path) would quietly
+            # make an empty database, which is how a deleted file once became
+            # a valid-looking empty one that everything after it trusted.
+            if not os.path.isfile(self.active_db_path):
+                self._heal_ram("the RAM database file is missing")
+            uri = 'file:' + quote(os.path.abspath(self.active_db_path)) + '?mode=rw'
+            conn = sqlite3.connect(uri, uri=True, timeout=60)
+        else:
+            conn = sqlite3.connect(self.active_db_path, timeout=60)
         
         # Enable WAL for concurrency
         if USE_WAL_MODE:
@@ -397,6 +625,32 @@ class DatabaseHandler:
 
 # Initialize the Handler
 db_handler = DatabaseHandler(DB_FILE, DB_MODE)
+_MANAGER_STARTED_AT = time.time()
+
+def _warn_if_shm_can_be_cleared():
+    """RAM mode keeps the live database in /dev/shm. systemd-logind (RemoveIPC,
+    on by default) deletes a regular account's files there when its last
+    login session ends, e.g. an SSH logout, while the manager keeps running.
+    The manager now reloads the disk copy when that happens, but up to a
+    minute of changes is lost each time, so say how to stop it."""
+    if db_handler.mode != 'ram' or platform.system() != 'Linux':
+        return
+    try:
+        import pwd
+        uid = os.getuid()
+        if uid < 1000:
+            return                                   # system accounts are exempt
+        user = pwd.getpwuid(uid).pw_name
+        out = subprocess.run(['loginctl', 'show-user', user, '-p', 'Linger'],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        if out == 'Linger=no':
+            print(f"[!!!] DB Mode RAM: account '{user}' is a login account without lingering, so the system "
+                  f"deletes the live database in /dev/shm whenever its last login session ends (SSH logout). "
+                  f"Run once:  sudo loginctl enable-linger {user}   (or set DB_MODE = 'disk').")
+    except Exception:
+        pass
+
+_warn_if_shm_can_be_cleared()
 
 def backup_database():
     """Write a consistent, timestamped copy of the DB to DB_BACKUP_DIR using the
@@ -404,6 +658,12 @@ def backup_database():
     DB_BACKUP_RETENTION copies. The DB is the single source of truth for the
     whole queue + earnings ledger, so this guards against corruption/disk loss."""
     if not DB_BACKUP_ENABLED:
+        return
+    problem = db_handler.live_copy_problem()
+    if problem:
+        # A backup of a wiped database is worthless, and writing it would
+        # prune a good one out of the retention window.
+        print(f"[!!!] DB backup skipped: the live database looks wiped — {problem}. Existing backups were kept.")
         return
     try:
         os.makedirs(DB_BACKUP_DIR, exist_ok=True)
@@ -3334,6 +3594,35 @@ def admin_panel(): return render_template('admin.html')
 @app.route('/api/ping')
 def api_ping(): return jsonify({"status": "pong"})
 
+@app.route('/api/health')
+def api_health():
+    """Is the database usable? /api/ping answers even when every database
+    request fails; this one reads the jobs table and answers 503 when it cannot,
+    or when the RAM->disk sync is being refused or has not been written for
+    five minutes. For an uptime monitor."""
+    info = {"status": "ok", "db_mode": db_handler.mode, "db_reloads": db_handler.heals}
+    problems = []
+    try:
+        conn = db_handler.get_connection()
+        try:
+            info["jobs"] = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        finally:
+            conn.close()
+    except Exception as e:
+        problems.append(f"database: {type(e).__name__}")
+    if db_handler.mode == 'ram':
+        if db_handler._sync_refusals:
+            problems.append(f"disk sync refused {db_handler._sync_refusals}x")
+        since = time.time() - (db_handler.last_sync_ok or _MANAGER_STARTED_AT)
+        info["last_disk_sync_sec"] = int(since)
+        if since > 300:
+            problems.append("no disk sync for 5 minutes")
+    if problems:
+        info["status"] = "error"
+        info["problems"] = problems
+        return jsonify(info), 503
+    return jsonify(info)
+
 _WORKER_SCRIPT_CACHE = {"key": None, "body": None}
 
 def _worker_script_bytes():
@@ -5513,6 +5802,11 @@ def admin_action():
     # busy timeout (60s) WITH db_lock held, freezing every worker endpoint.
     for _msg in post_commit_logs:
         log_event("WARN", _msg)
+
+    if action == 'purge_queue':
+        # A deliberate shrink of the jobs table: write it to disk now and tell
+        # the wipe guard it is intended, before the rescan refills the queue.
+        db_handler.sync_to_disk(allow_shrink=True)
 
     if action == 'purge_queue' or action == 'archive_history':
         # FIXED: Run scan in a background thread to prevent client timeout
