@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import quote
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +42,9 @@ def load(path, guard=True):
         'shutil': shutil, 'platform': platform, 'datetime': datetime, 'quote': quote,
         'db_lock': threading.RLock(), 'USE_WAL_MODE': True, 'DB_SHRINK_GUARD': guard,
         'DB_BACKUP_ENABLED': True, 'DB_BACKUP_DIR': 'unset', 'DB_BACKUP_RETENTION': 3,
+        'DB_BACKUP_KEEP_HOURLY': 0, 'DB_BACKUP_KEEP_DAILY': 0,
+        're': __import__('re'), 'timedelta': __import__('datetime').timedelta,
+        'log_event': lambda *a, **k: None,
     }
     exec(compile(text[start:text.index('# Initialize the Handler')], path, 'exec'), names)
     exec(compile(text[text.index('def backup_database():'):text.index('def _backup_loop():')], path, 'exec'), names)
@@ -315,6 +318,51 @@ class Guard(Base):
         lines = [line for line in out.getvalue().splitlines() if 'DB SYNC REFUSED' in line]
         self.assertEqual(len(lines), 3)               # 1st, 10th, 20th
         self.assertIn('NOT overwritten', lines[0])
+
+
+class Backups(Base):
+    """Backups are checked before they count, and kept in tiers."""
+
+    def test_a_backup_that_fails_its_check_is_discarded(self):
+        make_db(self.disk, 500)
+        self.start()
+        real = self.names['_backup_problem']
+        self.names['_backup_problem'] = lambda path, live: "integrity_check: broken"
+        self.names['backup_database']()
+        self.assertEqual(self.backups(), [])          # nothing kept, no .tmp left behind
+        self.names['_backup_problem'] = real
+        self.names['backup_database']()
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_backup_check_finds_a_damaged_or_short_copy(self):
+        check = self.names['_backup_problem']
+        good = os.path.join(self.tmp, 'good.bak')
+        make_db(good, 500)
+        self.assertIsNone(check(good, 500))
+        self.assertIn('500 jobs', check(good, 800))
+        empty = os.path.join(self.tmp, 'empty.bak')
+        sqlite3.connect(empty).close()
+        self.assertIsNotNone(check(empty, None))
+        damaged = os.path.join(self.tmp, 'damaged.bak')
+        shutil.copy(good, damaged)
+        with open(damaged, 'r+b') as fh:
+            fh.seek(8192)
+            fh.write(b'\xff' * 8192)
+        self.assertIsNotNone(check(damaged, 500))
+
+    def test_tiers(self):
+        self.names.update(DB_BACKUP_RETENTION=2, DB_BACKUP_KEEP_HOURLY=3, DB_BACKUP_KEEP_DAILY=4)
+        now = datetime(2026, 12, 10, 12, 30)
+        def name(t): return 'encoding_jobs.db.%s.bak' % t.strftime('%Y%m%d_%H%M%S')
+        times = [now - timedelta(minutes=m) for m in (5, 20, 65, 80, 125, 200, 400)]      # today
+        times += [now - timedelta(days=d, hours=h) for d in (1, 2, 3, 5, 9) for h in (0, 6)]
+        names = [name(t) for t in times] + ['encoding_jobs.db.by_hand.bak']
+        keep = self.names['_backups_to_keep'](names, now)
+        kept = sorted(n for n in names if n in keep)
+        expect = [name(now - timedelta(minutes=m)) for m in (5, 20, 65, 125)]              # newest 2 + 1 per hour for 3 h
+        expect += [name(now - timedelta(days=d)) for d in (1, 2, 3)]                       # newest of each day, 4 days
+        expect += ['encoding_jobs.db.by_hand.bak']                                         # no time in the name: kept
+        self.assertEqual(kept, sorted(expect))
 
 
 class Heal(Base):

@@ -145,6 +145,17 @@ try:
         from config import DB_BACKUP_RETENTION
     except ImportError:
         DB_BACKUP_RETENTION = 10
+    # Besides the newest DB_BACKUP_RETENTION copies: one per hour for this
+    # many hours and one per day for this many days (0 = off). With either
+    # set, a backup is taken at least hourly.
+    try:
+        from config import DB_BACKUP_KEEP_HOURLY
+    except ImportError:
+        DB_BACKUP_KEEP_HOURLY = 12
+    try:
+        from config import DB_BACKUP_KEEP_DAILY
+    except ImportError:
+        DB_BACKUP_KEEP_DAILY = 7
     # Refuse to copy a database that looks wiped over a good one (RAM->disk
     # sync, start-up recovery, timestamped backups). Set False in config.py
     # only while deliberately removing most of the jobs table by hand.
@@ -238,6 +249,29 @@ try:
     CHUNK_DURATION_SEC = max(60, int(CHUNK_DURATION_SEC))
 except (TypeError, ValueError):
     CHUNK_DURATION_SEC = 300
+
+# Self-test mode (MANAGER_SELFTEST=1): the auto-updater starts a copy of a new
+# version this way, in a throw-away folder, before it restarts into it. The
+# module is imported in full and answers a few requests against an empty
+# database, then exits (see _selftest at the bottom). Everything the settings
+# could point at outside that folder is redirected here, and no background
+# thread is started, so the real database, media and source are never touched.
+MANAGER_SELFTEST = os.environ.get('MANAGER_SELFTEST') == '1'
+if MANAGER_SELFTEST:
+    import tempfile as _tempfile
+    # Inside the current folder: the updater runs this in a temporary copy
+    # and deletes that whole folder afterwards, whatever happens here.
+    _SELFTEST_DIR = _tempfile.mkdtemp(prefix='selftest_data_', dir=os.getcwd())
+    DB_MODE = 'disk'
+    DB_FILE = os.path.join(_SELFTEST_DIR, 'selftest.db')
+    DB_BACKUP_ENABLED = False
+    DB_BACKUP_DIR = os.path.join(_SELFTEST_DIR, 'db_backups')
+    MANAGER_AUTO_UPDATE = False
+    MANAGER_RESTART_CMD = None
+    REMOTE_SOURCE_URL = None
+    SOURCE_DIRECTORY = os.path.join(_SELFTEST_DIR, 'source_media')
+    COMPLETED_DIRECTORY = os.path.join(_SELFTEST_DIR, 'completed_media')
+    os.makedirs(SOURCE_DIRECTORY); os.makedirs(COMPLETED_DIRECTORY)
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
@@ -665,32 +699,115 @@ def backup_database():
         # prune a good one out of the retention window.
         print(f"[!!!] DB backup skipped: the live database looks wiped — {problem}. Existing backups were kept.")
         return
+    tmp_path = None
     try:
         os.makedirs(DB_BACKUP_DIR, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         base = os.path.basename(db_handler.disk_path)
-        dest_path = os.path.join(DB_BACKUP_DIR, f"{base}.{stamp}.bak")
-        src = sqlite3.connect(db_handler.active_db_path)
-        dst = sqlite3.connect(dest_path)
+        # Not on a nearly full disk: a half-written backup helps nobody, and
+        # the disk copy of the live database needs the room more.
         try:
+            need = os.path.getsize(db_handler.active_db_path) * 3
+            free = shutil.disk_usage(DB_BACKUP_DIR).free
+            if free < need:
+                _backup_failed(f"only {free // 2**20} MB free in {DB_BACKUP_DIR}")
+                return
+        except OSError:
+            pass
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest_path = os.path.join(DB_BACKUP_DIR, f"{base}.{stamp}.bak")
+        tmp_path = dest_path + ".tmp"
+        src = sqlite3.connect(db_handler.active_db_path)
+        dst = sqlite3.connect(tmp_path)
+        try:
+            live_jobs = DatabaseHandler._count_jobs(src)
             with dst:
                 src.backup(dst)
         finally:
             dst.close(); src.close()
-        # Prune: keep the newest RETENTION backups for this base name.
-        backups = sorted(
-            [f for f in os.listdir(DB_BACKUP_DIR)
-             if f.startswith(base + ".") and f.endswith(".bak")])
-        excess = len(backups) - max(1, int(DB_BACKUP_RETENTION))
-        for old in backups[:max(0, excess)]:
+        # Check the copy before it counts as a backup (and before anything
+        # older is pruned to make room for it).
+        bad = _backup_problem(tmp_path, live_jobs)
+        if bad:
+            os.remove(tmp_path)
+            _backup_failed(f"the copy failed its check ({bad}); existing backups were kept")
+            return
+        os.replace(tmp_path, dest_path)
+        tmp_path = None
+        _prune_backups(base)
+        print(f"[*] DB backup written and verified: {dest_path}")
+    except Exception as e:
+        _backup_failed(str(e))
+    finally:
+        try:
+            if tmp_path and os.path.exists(tmp_path): os.remove(tmp_path)
+        except OSError:
+            pass
+
+def _backup_failed(reason):
+    print(f"[!] DB backup failed: {reason}")
+    try:
+        log_event("ERROR", f"DB backup failed: {reason}")
+    except Exception:
+        pass
+
+def _backup_problem(path, live_jobs):
+    """Why a freshly written backup is not usable, or None."""
+    try:
+        # immutable: nobody else has this file open, and without it SQLite
+        # would leave -wal/-shm files beside a copy of a WAL-mode database.
+        uri = 'file:' + quote(os.path.abspath(path).replace(os.sep, '/')) + '?mode=ro&immutable=1'
+        conn = sqlite3.connect(uri, uri=True, timeout=60)
+        try:
+            res = conn.execute("PRAGMA integrity_check").fetchone()
+            if not res or res[0] != 'ok':
+                return f"integrity_check: {res[0] if res else 'no answer'}"
+            jobs = DatabaseHandler._count_jobs(conn)
+        finally:
+            conn.close()
+    except Exception as e:
+        return f"cannot be opened: {e}"
+    if jobs is None:
+        return "no jobs table"
+    if live_jobs is not None and jobs != live_jobs:
+        return f"{jobs} jobs, the live database had {live_jobs}"
+    return None
+
+def _backups_to_keep(names, now=None):
+    """Which backup files to keep: the newest DB_BACKUP_RETENTION, plus the
+    newest of each of the last DB_BACKUP_KEEP_HOURLY hours and of each of the
+    last DB_BACKUP_KEEP_DAILY days. Names without a readable time are kept."""
+    now = now or datetime.now()
+    stamped, keep = [], set()
+    for name in names:
+        m = re.search(r'\.(\d{8}_\d{6})\.bak$', name)
+        try:
+            stamped.append((datetime.strptime(m.group(1), "%Y%m%d_%H%M%S"), name))
+        except (AttributeError, ValueError):
+            keep.add(name)
+    stamped.sort(reverse=True)                      # newest first
+    keep.update(name for _t, name in stamped[:max(1, int(DB_BACKUP_RETENTION))])
+    hours, days = set(), set()
+    for t, name in stamped:
+        age = now - t
+        hour_key, day_key = t.strftime("%Y%m%d%H"), t.strftime("%Y%m%d")
+        if age <= timedelta(hours=int(DB_BACKUP_KEEP_HOURLY)) and hour_key not in hours:
+            hours.add(hour_key); keep.add(name)
+        if age <= timedelta(days=int(DB_BACKUP_KEEP_DAILY)) and day_key not in days:
+            days.add(day_key); keep.add(name)
+    return keep
+
+def _prune_backups(base):
+    names = [f for f in os.listdir(DB_BACKUP_DIR) if f.startswith(base + ".") and f.endswith(".bak")]
+    keep = _backups_to_keep(names)
+    for old in names:
+        if old not in keep:
             try: os.remove(os.path.join(DB_BACKUP_DIR, old))
             except OSError: pass
-        print(f"[*] DB backup written: {dest_path}")
-    except Exception as e:
-        print(f"[!] DB backup failed: {e}")
 
 def _backup_loop():
     interval = max(1, int(DB_BACKUP_INTERVAL_HOURS)) * 3600
+    if int(DB_BACKUP_KEEP_HOURLY) > 0 or int(DB_BACKUP_KEEP_DAILY) > 0:
+        interval = min(interval, 3600)
     # Take one shortly after startup, then on the configured interval.
     time.sleep(120)
     while True:
@@ -774,6 +891,61 @@ def _restart_self():
         pass
     return False
 
+_SELFTEST_FILES = ('manager.py', 'worker_template.py', 'worker_template.py.sig',
+                   'requirements.txt', 'templates', 'static')
+
+def _check_new_code(ref=None):
+    """Would this manager version start? ref is a git commit to check before
+    it is pulled; None checks the files on disk (someone pulled by hand).
+    The version is copied to a temporary folder with this server's config.py
+    and started there with MANAGER_SELFTEST=1 (see _selftest). Returns '' when
+    it starts and answers, otherwise the reason. A version from before the
+    self-test existed cannot be checked and counts as fine."""
+    import tempfile, tarfile, io
+    tmp = tempfile.mkdtemp(prefix='fractum_selftest_')
+    try:
+        if ref:
+            have = set((_git('ls-tree', '--name-only', ref, timeout=60).stdout or '').split('\n'))
+            paths = [p for p in _SELFTEST_FILES if p in have]
+            arc = subprocess.run(['git', 'archive', '--format=tar', ref, '--'] + paths,
+                                 cwd=_REPO_DIR, capture_output=True, timeout=120)
+            if arc.returncode != 0:
+                return f"git archive failed: {arc.stderr.decode('utf-8', 'replace')[-200:]}"
+            with tarfile.open(fileobj=io.BytesIO(arc.stdout)) as tf:
+                tf.extractall(tmp)
+        else:
+            for name in _SELFTEST_FILES:
+                src = os.path.join(_REPO_DIR, name)
+                if os.path.isdir(src): shutil.copytree(src, os.path.join(tmp, name))
+                elif os.path.isfile(src): shutil.copy2(src, os.path.join(tmp, name))
+        shutil.copy2(os.path.join(_REPO_DIR, 'config.py'), os.path.join(tmp, 'config.py'))
+        with open(os.path.join(tmp, 'manager.py'), encoding='utf-8', errors='replace') as f:
+            if 'MANAGER_SELFTEST' not in f.read():
+                return ''
+        env = dict(os.environ, MANAGER_SELFTEST='1', PYTHONDONTWRITEBYTECODE='1')
+
+        def run():
+            return subprocess.run([sys.executable, '-c', 'import manager'], cwd=tmp, env=env,
+                                  capture_output=True, text=True, timeout=300)
+        res = run()
+        if res.returncode != 0 and 'ModuleNotFoundError' in (res.stderr or ''):
+            # A new dependency: install the new requirements, then try again.
+            req = os.path.join(tmp, 'requirements.txt')
+            if os.path.exists(req):
+                subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-r', req],
+                               capture_output=True, timeout=600)
+                res = run()
+        if res.returncode == 0 and 'SELFTEST OK' in (res.stdout or ''):
+            return ''
+        tail = [ln for ln in ((res.stdout or '') + (res.stderr or '')).strip().splitlines() if ln.strip()]
+        return ' | '.join(tail[-3:])[-400:] or f"exit code {res.returncode}"
+    except subprocess.TimeoutExpired:
+        return "it did not start within 5 minutes"
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 def _auto_update_loop():
     """Periodically fast-forward to origin/<branch> and restart into it.
     Never touches a repo with local (tracked) modifications, and only ever
@@ -783,6 +955,7 @@ def _auto_update_loop():
     stale_check_sec = 300
     last_fetch = time.monotonic()
     warned_no_restart = False
+    refused = set()          # commits whose start-up check failed (reported once each)
     while True:
         time.sleep(stale_check_sec)
         try:
@@ -795,6 +968,15 @@ def _auto_update_loop():
             if _STARTUP_GIT_HEAD:
                 cur = (_git('rev-parse', 'HEAD').stdout or '').strip()
                 if cur and cur != _STARTUP_GIT_HEAD:
+                    if cur in refused:
+                        continue
+                    why = _check_new_code()
+                    if why:
+                        refused.add(cur)
+                        log_event("ERROR", f"On-disk code moved to {cur[:7]}, but that version fails its "
+                                           f"start-up check, so the manager keeps running {_STARTUP_GIT_HEAD[:7]} "
+                                           f"and will NOT restart into it: {why}")
+                        continue
                     log_event("WARN", f"On-disk code moved {_STARTUP_GIT_HEAD[:7]} -> {cur[:7]} since "
                                       "startup (external git pull?) — restarting to load it.")
                     try:
@@ -821,6 +1003,16 @@ def _auto_update_loop():
                 continue
             if _git('status', '--porcelain', '--untracked-files=no').stdout.strip():
                 log_event("WARN", "Auto-update skipped: repo has local modifications.")
+                continue
+            if remote in refused:
+                continue
+            # Start the new version in a throw-away folder first. One that
+            # cannot start is never pulled, so the running manager stays up.
+            why = _check_new_code(remote)
+            if why:
+                refused.add(remote)
+                log_event("ERROR", f"Auto-update refused: version {remote[:7]} from origin/{branch} fails its "
+                                   f"start-up check and was not installed: {why}")
                 continue
             pull = _git('pull', '--ff-only', 'origin', branch)
             if pull.returncode != 0:
@@ -5357,21 +5549,37 @@ def api_all_jobs():
         limit = min(int(request.args.get('limit', 2000)), 10000)
     except (ValueError, TypeError):
         limit = 2000
+    # Paging and search, so every job can be reached however many there are
+    # (the cap alone hid the least recently updated ones past 10,000):
+    #   offset=N   skip the first N rows (use with limit; "total" says how many match)
+    #   q=text     only jobs whose id contains text
+    #   id=...     exactly this job
+    try:
+        offset = max(0, int(request.args.get('offset', 0)))
+    except (ValueError, TypeError):
+        offset = 0
     status_filter = request.args.get('status')
+    where, params = [], []
+    if status_filter:
+        where.append("status=?"); params.append(status_filter)
+    if request.args.get('id'):
+        where.append("id=?"); params.append(request.args.get('id'))
+    if request.args.get('q'):
+        where.append("instr(lower(id), lower(?)) > 0"); params.append(request.args.get('q'))
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
     with read_lock():
         conn = db_handler.get_connection(); conn.row_factory = sqlite3.Row
         try:
             c = conn.cursor()
-            if status_filter:
-                c.execute("SELECT id, status, worker_id, worker_version, last_updated, warnings FROM jobs "
-                          "WHERE status=? ORDER BY last_updated DESC LIMIT ?", (status_filter, limit))
-            else:
-                c.execute("SELECT id, status, worker_id, worker_version, last_updated, warnings FROM jobs "
-                          "ORDER BY last_updated DESC LIMIT ?", (limit,))
+            total = c.execute("SELECT COUNT(*) FROM jobs" + where_sql, params).fetchone()[0]
+            # id breaks ties, so pages do not overlap when times are equal.
+            c.execute("SELECT id, status, worker_id, worker_version, last_updated, warnings FROM jobs"
+                      + where_sql + " ORDER BY last_updated DESC, id LIMIT ? OFFSET ?",
+                      params + [limit, offset])
             jobs = [dict(r) for r in c.fetchall()]
         finally:
             conn.close()
-        return jsonify({"jobs": jobs})
+        return jsonify({"jobs": jobs, "total": total, "offset": offset, "limit": limit})
 
 @app.route('/api/earnings')
 @requires_auth
@@ -6146,6 +6354,35 @@ def maintenance_loop():
         except Exception as e:
             print(f"[!] Maintenance error: {e}")
         time.sleep(60)
+
+def _selftest():
+    """MANAGER_SELFTEST=1: prove this version starts and answers, then exit.
+    Prints SELFTEST OK and exits 0, or the reason and exits 1."""
+    code = 1
+    try:
+        init_db()
+        scan_and_queue()                     # an empty folder: exercises the scan
+        client = app.test_client()
+        import base64 as _b64
+        auth = {"Authorization": "Basic " + _b64.b64encode(f"{ADMIN_USER}:{ADMIN_PASS}".encode()).decode()}
+        for path, headers in (('/api/ping', {}), ('/api/health', {}), ('/', {}), ('/api/stats', {}),
+                              ('/api/series', {}), ('/dl/worker', {}),
+                              ('/admin', auth), ('/api/all_jobs?limit=5', auth), ('/api/logs', auth)):
+            status = client.get(path, headers=headers).status_code
+            if status >= 500 or (headers and status != 200):
+                raise RuntimeError(f"GET {path} answered {status}")
+        print("SELFTEST OK")
+        code = 0
+    except BaseException as e:
+        traceback.print_exc()
+        print(f"SELFTEST FAILED: {type(e).__name__}: {e}")
+    finally:
+        shutil.rmtree(_SELFTEST_DIR, ignore_errors=True)
+    sys.stdout.flush(); sys.stderr.flush()
+    os._exit(code)
+
+if MANAGER_SELFTEST:
+    _selftest()
 
 print("[*] Initializing Database...")
 init_db()

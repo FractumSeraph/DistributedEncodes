@@ -303,6 +303,8 @@ All available options are documented in `config.py.example`.
 - **A lost RAM database is reloaded from the disk copy** by the next request or the next sync, and logged as `DB RELOADED FROM DISK`. Changes since the last sync (up to a minute) are lost.
 - **A wiped database never replaces a good one** (`DB_SHRINK_GUARD`, on by default). A copy with no `jobs` table, or with under half the jobs of a copy holding 100 or more, is not written to disk by the sync (`DB SYNC REFUSED`), not "recovered" at start-up (it is kept as `encoding_jobs.db.rejected_ram`), and not written to `db_backups/`. The admin panel's *Purge Queue* is exempt. Set `DB_SHRINK_GUARD = False` only while removing most jobs by hand with an outside script.
 - **`/api/health`** reads the database and answers 503 when it cannot, when the disk sync is being refused, or when no sync has been written for five minutes. Point an uptime monitor at it (`/api/ping` answers even with a broken database).
+- **Admin API for scripts.** `/api/all_jobs` (admin login) takes `limit` (up to 10,000), `offset`, `status`, `q` (text contained in the job id) and `id` (one exact job), and returns `total`, so every job can be reached. Requests that change something (`POST`) must send an `Origin` header equal to the address they are sent to, e.g. `Origin: http://127.0.0.1:5000`.
+- **Backups are checked and kept in tiers.** Each backup is written under a temporary name, checked (`PRAGMA integrity_check`, same number of jobs as the live database) and only then counted; a copy that fails is discarded and logged, and nothing older is pruned for it. Kept: the newest `DB_BACKUP_RETENTION` (10), plus one per hour for `DB_BACKUP_KEEP_HOURLY` hours (12) and one per day for `DB_BACKUP_KEEP_DAILY` days (7). With either tier on, a backup is taken hourly. That is roughly 20 to 27 files, each the size of the database; set both to 0 for the old behaviour. No backup is written when the disk has less free space than three times the database.
 - Tests: `python tests/test_db_guard.py`.
 
 ---
@@ -551,6 +553,21 @@ python3 find_truncated.py --include-missing  # also re-encode jobs with no outpu
 > disk copy), or re-queue the listed jobs from the admin panel instead. The
 > script warns and asks for confirmation when it detects RAM mode.
 
+### `find_silent.py`
+Finds finished encodes with no audio track, or with the video muxed twice
+instead of video + audio (files accepted before the upload check looked for
+this):
+```bash
+python3 find_silent.py              # detect + report only (safe)
+python3 find_silent.py --requeue    # also re-encode the defective ones
+```
+A silent file counts as **defective** when the job's stored source information
+says the source has audio. A silent file whose source is not known to have
+audio (a silent film, or an old job) is listed as **unknown** and only
+re-queued with `--include-unknown`. Only files still in `COMPLETED_DIRECTORY`
+are checked. `--requeue` asks the running manager to delete the output and
+queue the job again, so it is safe in RAM mode.
+
 ### `update.sh` / `update.ps1`
 Pulls the latest code from git and restarts the service. Run on the manager host.
 
@@ -564,6 +581,16 @@ zero-downtime gunicorn reload (SIGHUP), otherwise a clean exit under systemd
 (`Restart=always` relaunches it). A repo with local modifications is left
 alone, and diverged history is reported instead of force-reset. Security
 note: whoever can push to that branch controls the server — protect it.
+
+**A version that cannot start is not installed.** Before pulling, the manager
+copies the new version to a temporary folder with this server's `config.py`
+and starts it there in self-test mode (`MANAGER_SELFTEST=1`): it imports in
+full, creates an empty database, and answers the dashboard, admin and API
+pages, touching nothing real. If that fails (a syntax error, a crash at
+start-up, a missing package that `requirements.txt` does not provide, a page
+answering with an error), the update is refused, the reason is logged as
+`Auto-update refused: ...`, and the manager keeps running the version it has.
+The same check runs before restarting into code someone pulled by hand.
 
 **Worker FFmpeg requirements:** workers require FFmpeg **7.1+** with
 `libsvtav1` at startup. Older or unsuitable system installs are ignored and a
