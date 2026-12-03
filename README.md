@@ -297,6 +297,14 @@ DB_MODE = 'disk'
 
 All available options are documented in `config.py.example`.
 
+**RAM mode and database safety.** With `DB_MODE = 'ram'` the live database is `/dev/shm/encoding_jobs.db`, copied to the disk file every minute and into `db_backups/` on a schedule.
+
+- **Enable lingering** if the manager runs under a normal login account: `sudo loginctl enable-linger <account>`. Without it, systemd-logind deletes that account's files in `/dev/shm` when its last login session ends (for example an SSH logout) while the manager keeps running. The manager prints a warning at start-up when lingering is off.
+- **A lost RAM database is reloaded from the disk copy** by the next request or the next sync, and logged as `DB RELOADED FROM DISK`. Changes since the last sync (up to a minute) are lost.
+- **A wiped database never replaces a good one** (`DB_SHRINK_GUARD`, on by default). A copy with no `jobs` table, or with under half the jobs of a copy holding 100 or more, is not written to disk by the sync (`DB SYNC REFUSED`), not "recovered" at start-up (it is kept as `encoding_jobs.db.rejected_ram`), and not written to `db_backups/`. The admin panel's *Purge Queue* is exempt. Set `DB_SHRINK_GUARD = False` only while removing most jobs by hand with an outside script.
+- **`/api/health`** reads the database and answers 503 when it cannot, when the disk sync is being refused, or when no sync has been written for five minutes. Point an uptime monitor at it (`/api/ping` answers even with a broken database).
+- Tests: `python tests/test_db_guard.py`.
+
 ---
 
 ### 3. Run the Server

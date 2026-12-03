@@ -103,8 +103,20 @@ DB_FILE = "encoding_jobs.db"
 
 # Database Mode:
 # 'disk' = Standard file-based.
-# 'ram'  = Load into Memory.
+# 'ram'  = Load into Memory (Linux: /dev/shm), copied to DB_FILE every minute.
+#          IMPORTANT: if the manager runs under a normal login account, run
+#          once:  sudo loginctl enable-linger <account>
+#          Otherwise the system deletes that account's files in /dev/shm when
+#          its last login session ends (an SSH logout), while the manager is
+#          still running. The manager warns about this at start-up, and
+#          reloads the disk copy if it happens (losing up to a minute).
 DB_MODE = 'ram'
+
+# Wipe guard: the manager never copies a database that looks wiped (no jobs
+# table, or under half the jobs of a copy with 100+ jobs) over a good one:
+# not in the minute sync, not at start-up, not into db_backups/. Set False
+# only while removing most of the jobs table by hand with an outside script.
+DB_SHRINK_GUARD = True
 
 # Write-Ahead Logging (WAL):
 # True  = Faster, better concurrency (Recommended for Local Disk & RAM)
