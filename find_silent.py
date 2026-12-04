@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 """
-Find (and optionally re-queue) finished encodes that have no audio track, or
-more than one video track (the worker-3.0.26 defect: the video was muxed twice
-instead of video + audio, so the file plays silently). Such files were accepted
-before the manager's upload check looked for them.
+Find (and optionally re-queue) finished encodes with a defect that the
+manager's upload check did not catch at the time:
+
+  - no audio track, or more than one video track (the worker-3.0.26 defect:
+    the video was muxed twice instead of video + audio, so it plays silently);
+  - a file that runs longer than its source (before worker 3.21.0 a whole-file
+    encode that was stopped and resumed could be joined with a frozen picture
+    and silence at the join);
+  - picture and sound of different length (a video chunk that came out short,
+    but also a source whose sound simply outlasts its picture). Listed
+    separately as LENGTH MISMATCH, to be checked by hand;
+  - no subtitles although the source has text subtitles (lost by a resumed
+    encode before 3.21.0, or dropped after a muxer error). Listed separately.
 
 Run from the same directory as config.py (like the other utility scripts):
 
@@ -11,11 +20,14 @@ Run from the same directory as config.py (like the other utility scripts):
     python3 find_silent.py --requeue    # also re-encode the defective ones
 
 Detection: every .mp4 under COMPLETED_DIRECTORY is read with ffprobe. A file
-is DEFECTIVE when it has more than one video track, or when it has no audio
-track and the job's stored source information says the source has one. A file
-with no audio whose source is not known to have audio (a silent film, or a job
-from before that information was stored) is listed separately as UNKNOWN and is
-only re-queued with --include-unknown.
+is DEFECTIVE when it has more than one video track, when it has no audio
+track and the job's stored source information says the source has one, or when
+it is more than 3 seconds longer than its source. A file with no audio whose
+source is not known to have audio (a silent film, or a job from before that
+information was stored) is listed separately as UNKNOWN and is only re-queued
+with --include-unknown. Files without subtitles are listed as SUBTITLES MISSING
+(--include-subtitles), files whose picture and sound differ by more than 3
+seconds as LENGTH MISMATCH (--include-mismatch).
 
 Only files that are present are checked. Outputs that were moved off the
 server are not looked at.
@@ -51,10 +63,12 @@ ADMIN_PASS          = getattr(config, 'ADMIN_PASS', '')
 
 
 def probe_streams(path):
-    """(video_tracks, audio_tracks) of a file, or None when ffprobe fails.
-    Cover art (an attached picture) is not counted as a video track."""
+    """(video tracks, audio tracks, subtitle tracks, video seconds, audio
+    seconds) of a file, or None when ffprobe fails. A length is 0.0 when the
+    file does not state it. Cover art (an attached picture) is not counted as
+    a video track."""
     cmd = ['ffprobe', '-v', 'error', '-show_entries',
-           'stream=codec_type:stream_disposition=attached_pic', '-of', 'json', path]
+           'stream=codec_type,duration:stream_disposition=attached_pic', '-of', 'json', path]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         streams = json.loads(res.stdout or '{}').get('streams')
@@ -62,14 +76,25 @@ def probe_streams(path):
             return None
     except Exception:
         return None
+    def _len(kind):
+        best = 0.0
+        for s in streams:
+            if s.get('codec_type') == kind and not (s.get('disposition') or {}).get('attached_pic'):
+                try:
+                    best = max(best, float(s.get('duration') or 0))
+                except (TypeError, ValueError):
+                    pass
+        return best
     video = sum(1 for s in streams if s.get('codec_type') == 'video'
                 and not (s.get('disposition') or {}).get('attached_pic'))
     audio = sum(1 for s in streams if s.get('codec_type') == 'audio')
-    return video, audio
+    subs = sum(1 for s in streams if s.get('codec_type') == 'subtitle')
+    return video, audio, subs, _len('video'), _len('audio')
 
 
 def load_jobs():
-    """{output path relative to COMPLETED_DIRECTORY: (job id, status, source has audio)}.
+    """{output path relative to COMPLETED_DIRECTORY: (job id, status, source has
+    audio, source has text subtitles, source seconds)}; None where not known.
     Reads the live database read-only (the RAM copy when the manager uses one)."""
     path = os.path.abspath(DB_FILE)
     ram = os.path.join('/dev/shm', os.path.basename(DB_FILE))
@@ -81,15 +106,22 @@ def load_jobs():
     conn = sqlite3.connect('file:' + quote(path) + '?mode=ro', uri=True, timeout=60)
     jobs = {}
     try:
-        for job_id, status, meta in conn.execute(
-                "SELECT id, status, stream_meta FROM jobs WHERE id NOT GLOB 'HISTORY_[0-9]*'"):
-            has_audio = None
+        for job_id, status, meta, src_dur in conn.execute(
+                "SELECT id, status, stream_meta, source_duration_sec FROM jobs "
+                "WHERE id NOT GLOB 'HISTORY_[0-9]*'"):
+            has_audio = has_subs = None
             try:
                 if meta:
-                    has_audio = json.loads(meta).get('audio_index') is not None
+                    m = json.loads(meta)
+                    has_audio = m.get('audio_index') is not None
+                    has_subs = bool(m.get('subtitle_indices'))
             except (ValueError, AttributeError):
                 pass
-            jobs[os.path.splitext(job_id)[0] + '.mp4'] = (job_id, status, has_audio)
+            try:
+                src_dur = float(src_dur or 0) or None
+            except (TypeError, ValueError):
+                src_dur = None
+            jobs[os.path.splitext(job_id)[0] + '.mp4'] = (job_id, status, has_audio, has_subs, src_dur)
     finally:
         conn.close()
     return jobs
@@ -114,9 +146,13 @@ def requeue(manager_url, job_id):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Find finished encodes with no audio or a doubled video track.")
+    ap = argparse.ArgumentParser(description="Find finished encodes with a defect the upload check did not catch at the time.")
     ap.add_argument('--requeue', action='store_true',
                     help="Re-encode the DEFECTIVE ones: the running manager deletes the output and queues the job.")
+    ap.add_argument('--include-subtitles', action='store_true',
+                    help="With --requeue: also re-encode files that have no subtitles although the source has.")
+    ap.add_argument('--include-mismatch', action='store_true',
+                    help="With --requeue: also re-encode files whose picture and sound differ in length.")
     ap.add_argument('--include-unknown', action='store_true',
                     help="With --requeue: also re-encode silent files whose source is not known to have audio.")
     ap.add_argument('--manager-url', default=f"http://127.0.0.1:{SERVER_PORT}",
@@ -135,20 +171,29 @@ def main():
     files.sort()
     print(f"[*] Checking {len(files)} file(s) under {root} ...\n")
 
-    defective, unknown, unreadable, no_job = [], [], [], 0
+    defective, unknown, nosubs, mismatch, unreadable, no_job = [], [], [], [], [], 0
     for n, path in enumerate(files, 1):
         if n % 250 == 0:
             print(f"    ... {n}/{len(files)}", flush=True)
         rel = os.path.relpath(path, root).replace(os.sep, '/')
-        job_id, status, src_audio = jobs.get(rel, (None, None, None))
+        job_id, status, src_audio, src_subs, src_dur = jobs.get(rel, (None, None, None, None, None))
         if job_id is None:
             no_job += 1
         res = probe_streams(path)
         if res is None:
             unreadable.append(rel)
             continue
-        video, audio = res
-        if video > 1:
+        video, audio, subs, vdur, adur = res
+        if subs == 0 and src_subs:
+            nosubs.append((rel, job_id, status, "no subtitles (the source has text subtitles)"))
+        if video == 1 and src_dur and max(vdur, adur) > src_dur + 3.0:
+            defective.append((rel, job_id, status,
+                              f"{max(vdur, adur) - src_dur:.0f}s longer than its source "
+                              "(a stretched join in a resumed encode)"))
+        elif video == 1 and audio and vdur > 0 and adur > 0 and abs(vdur - adur) > 3.0:
+            src = f", source {src_dur:.0f}s" if src_dur else ""
+            mismatch.append((rel, job_id, status, f"picture {vdur:.0f}s, sound {adur:.0f}s{src}"))
+        elif video > 1:
             defective.append((rel, job_id, status, f"{video} video tracks, {audio} audio"))
         elif audio == 0 and src_audio:
             defective.append((rel, job_id, status, "no audio track (the source has one)"))
@@ -166,6 +211,8 @@ def main():
         print()
 
     show("DEFECTIVE", defective)
+    show("SUBTITLES MISSING", nosubs)
+    show("LENGTH MISMATCH (picture and sound differ; check one by hand before re-encoding)", mismatch)
     show("UNKNOWN (silent, source not known to have audio)", unknown)
     if unreadable:
         print(f"UNREADABLE by ffprobe (not judged): {len(unreadable)}")
@@ -175,11 +222,14 @@ def main():
     print(f"Checked {len(files)} file(s); {no_job} have no job in the database.")
 
     if not args.requeue:
-        if defective or unknown:
+        if defective or unknown or nosubs or mismatch:
             print("\nNothing was changed. Run again with --requeue to re-encode the DEFECTIVE ones.")
         return
 
-    targets = defective + (unknown if args.include_unknown else [])
+    targets = (defective + (unknown if args.include_unknown else [])
+               + (nosubs if args.include_subtitles else [])
+               + (mismatch if args.include_mismatch else []))
+    targets = list({t[1]: t for t in targets}.values())      # a file can be in two lists
     targets = [t for t in targets if t[1] and t[2] == 'completed']
     if not targets:
         print("\nNothing to re-queue (only completed jobs with a file are re-queued).")

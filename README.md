@@ -563,19 +563,22 @@ python3 find_truncated.py --include-missing  # also re-encode jobs with no outpu
 > start the manager first.
 
 ### `find_silent.py`
-Finds finished encodes with no audio track, or with the video muxed twice
-instead of video + audio (files accepted before the upload check looked for
-this):
+Finds finished encodes with a defect that the upload check did not catch at the
+time. Every `.mp4` in `COMPLETED_DIRECTORY` is read with `ffprobe`:
 ```bash
 python3 find_silent.py              # detect + report only (safe)
 python3 find_silent.py --requeue    # also re-encode the defective ones
 ```
-A silent file counts as **defective** when the job's stored source information
-says the source has audio. A silent file whose source is not known to have
-audio (a silent film, or an old job) is listed as **unknown** and only
-re-queued with `--include-unknown`. Only files still in `COMPLETED_DIRECTORY`
-are checked. `--requeue` asks the running manager to delete the output and
-queue the job again, so it is safe in RAM mode.
+| Listed as | Meaning | Re-queued by |
+|---|---|---|
+| **DEFECTIVE** | No audio although the source has it, the video muxed twice, or the file is more than 3 seconds longer than its source (a stopped and resumed whole-file encode from a worker before 3.21.0). | `--requeue` |
+| **SUBTITLES MISSING** | No subtitles although the source has text subtitles (lost by a resumed encode before 3.21.0, or dropped after a muxer error). | `--requeue --include-subtitles` |
+| **LENGTH MISMATCH** | Picture and sound differ by more than 3 seconds. This can be a short video chunk, but also a source whose sound outlasts its picture, so check one by hand first. | `--requeue --include-mismatch` |
+| **UNKNOWN** | Silent, and the source is not known to have audio (a silent film, or an old job). | `--requeue --include-unknown` |
+
+Only files still in `COMPLETED_DIRECTORY` are checked. `--requeue` asks the
+running manager to delete the output and queue the job again, so it is safe in
+RAM mode.
 
 ### `update.sh` / `update.ps1`
 Pull the latest code from git on the manager host. `update.sh` then restarts the `distributed-encodes.service` unit (user or system) when the code really changed; `update.ps1` asks you to restart the manager yourself. With the built-in auto-update below neither is needed.
