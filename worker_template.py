@@ -217,6 +217,9 @@ WORKER_VERSION = "3.20.2"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
+# Set by a host app (the Android app, before it installs an app update): take
+# no new work. Work in hand is finished and uploaded as usual.
+HOLD_NEW_WORK = threading.Event()
 # Set whenever the encoders are killed (Stop, a signal, a forced update). With
 # SHUTDOWN_EVENT alone the worker is draining: active work is allowed to finish.
 ABORT_EVENT = threading.Event()
@@ -3903,6 +3906,8 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                 d.update({"phase": "Quota", "pct": 0, "file": "-", "job_start": 0.0})
             elif msg == "Scheduled":
                 d.update({"phase": "Scheduled", "pct": 0, "file": "-", "job_start": 0.0})
+            elif msg == "Holding":
+                d.update({"phase": "Holding", "pct": 0, "file": "-", "job_start": 0.0})
             else:
                 d["phase"] = msg
         
@@ -4473,6 +4478,10 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
             update_status("Retired")
             log(worker_id, "Slot retired by auto jobs.")
             break
+        if HOLD_NEW_WORK.is_set():
+            update_status("Holding")
+            time.sleep(2)
+            continue
         if not schedule_window_open():
             # Outside the daily window (or before a start time): the work in
             # hand has finished; take nothing new until the window opens.

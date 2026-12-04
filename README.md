@@ -42,7 +42,7 @@ Encoded output is intended for [https://vsv.fractumseraph.net/](https://vsv.frac
 | `--max-size-mb N` | `0` (no limit) | Skip source files larger than N MB |
 | `--local-source DIR` | *(none)* | Read source files directly from disk instead of HTTP — useful when the worker runs on the same machine as the manager |
 | `--no-chunks` | off | Opt out of chunked encoding — always take whole files |
-| `--no-auto-update` | off | Never replace the worker script with a newer version from the manager; the worker only says when one is available (download `<manager>/dl/worker` over the script yourself). The manager still turns away workers older than its `MIN_CLIENT_VERSION`. Updates that are installed are always checked against the project's signing key (see Security Notes) |
+| `--no-auto-update` | off | Never replace the worker script with a newer version from the manager; the worker only says when one is available (download `<manager>/dl/worker` over the script yourself). The manager still turns away workers older than its `MIN_CLIENT_VERSION`. Each update is checked against the project's signing key; whether an unsigned one is refused depends on the enforcement switch (see Security Notes) |
 | `--ffmpeg PATH` | *(worker's own build)* | Use this FFmpeg instead of the worker's own build (see below); `ffprobe` is taken from the same folder |
 | `--wallet ADDR` | *(none)* | FractumCoin wallet address — verified uploads are credited to it for later payout (saved to `worker_config.json`) |
 | `--stop-at HH:MM` | *(none)* | At this local time, finish the work in hand and exit (like **F** in the pause menu). With `--start-at`: the end of a daily window (see *Timer* below) |
@@ -119,7 +119,7 @@ services:
 
 ### Option 2: Linux / WSL (One-liner)
 
-Installs FFmpeg and Python (the only step that uses `sudo`), then starts the worker as your own user in `~/FractumWorker`. Re-running the same line later picks up that folder again, including the saved worker name and any partial encode. Set `FRACTUM_DIR` to use a different folder.
+Installs FFmpeg and Python (the only step that uses `sudo`), then starts the worker as your own user in `~/FractumWorker`. Re-running the same line later picks up that folder again, including the saved worker name and any partial encode. For a different folder, set `FRACTUM_DIR` on the `bash` side of the pipe: `curl ... | FRACTUM_DIR=/path bash` (with sudo: `| sudo FRACTUM_DIR=/path bash`).
 
 ```bash
 curl -s "https://encode.fractumseraph.net/install?username=YourName&workername=LinuxNode" | bash
@@ -141,7 +141,7 @@ The script asks for a username and a worker name (press Enter to use the compute
 
 - Re-run the same line any time to update and restart the worker — the identity saved in `worker_config.json` is reused, so it only asks once.
 - The worker updates itself and restarts in the same window (worker 3.20.1+). Before that, the restart on Windows could close the window (Windows Terminal) and leave the worker stopped.
-- The worker picks its number of job slots itself (*Auto jobs*). Append `?jobs=2` for a fixed number, or `?series_id=X` to focus on one series (combine with `&`).
+- The worker picks its number of job slots itself (*Auto jobs*). Append `?jobs=2` for a fixed number, or `?series_id=X` to focus on one series. To use both, put the address in quotes, because PowerShell treats a bare `&` specially: `irm "https://encode.fractumseraph.net/install/windows?jobs=2&series_id=X" | iex`.
 
 <details>
 <summary><b>Manual setup</b> (if you'd rather not pipe a script into your shell)</summary>
@@ -291,7 +291,8 @@ WORKER_SECRET = "ChangeThisToALongRandomString"
 # Optional: scan an HTTP directory for remote source files
 # REMOTE_SOURCE_URL = "http://192.168.1.100:8080/"
 
-# Database mode: 'disk' (default) or 'ram' (Linux only, fastest)
+# Database mode: 'disk', or 'ram' (Linux only, fastest; what config.py.example
+# ships with: read "RAM mode and database safety" below before using it)
 DB_MODE = 'disk'
 ```
 
@@ -329,7 +330,10 @@ gunicorn --workers 1 --threads 8 --bind 0.0.0.0:5000 manager:app
 The included `distributed-encodes.service` file can be used for automatic startup:
 
 ```bash
-# Edit WorkingDirectory to match your clone path, then:
+# Edit WorkingDirectory in the file to match your clone path, then:
+mkdir -p ~/.config/systemd/user
+cp distributed-encodes.service ~/.config/systemd/user/
+systemctl --user daemon-reload
 systemctl --user enable --now distributed-encodes.service
 loginctl enable-linger $USER
 ```
@@ -404,7 +408,7 @@ All encoding is done by the worker. Settings are baked into `worker_template.py`
 | Video codec | `libsvtav1` (SVT-AV1) |
 | Preset | `2` (high quality, slow) |
 | CRF | `57` (every video) |
-| Resolution | 480p (scale to width, keep aspect) |
+| Resolution | 480p (height 480, width follows the aspect ratio) |
 | Audio codec | Opus, mono, 24kbps |
 | Container | `.mp4` |
 
@@ -529,10 +533,13 @@ python3 maintenance_tool.py
 Options: Archive History, Purge Queue.
 
 ### `reset_series.py`
-Resets all jobs matching a series name back to `queued` so they re-encode:
+Puts every job whose path contains a series or folder name back in the queue so it is encoded again:
 ```bash
-python3 reset_series.py "ShowName"
+python3 reset_series.py "ShowName"          # shows the matches and asks first
+python3 reset_series.py "ShowName" --list   # only show the matches
+python3 reset_series.py "ShowName" --yes    # no question
 ```
+The name is matched as plain text (at least 3 characters, any case); archived history rows are never touched. The reset is done by the running manager (the admin panel's *retry* action), so it works in RAM mode and also revives permanently failed jobs. With the manager stopped it edits the database file directly, in disk mode only.
 
 ### `find_truncated.py`
 Finds completed jobs whose encoded output is much shorter than its source —
@@ -548,11 +555,10 @@ python3 find_truncated.py --include-missing  # also re-encode jobs with no outpu
 > disk is *expected*, not a defect — those are listed separately and **not**
 > counted as needing re-encode. Only add `--include-missing` if you know those
 > outputs are truly gone and must be regenerated.
-> **RAM mode:** detection is always safe to run, but `--requeue` writes to the
-> disk DB, which a running RAM-mode manager overwrites on its next sync — stop
-> the manager before `--requeue` and start it again after (it reloads the newer
-> disk copy), or re-queue the listed jobs from the admin panel instead. The
-> script warns and asks for confirmation when it detects RAM mode.
+> **`--requeue` is done by the running manager** (the admin panel's *retry*
+> action), so it works in RAM mode. With the manager stopped it edits the
+> database file directly, in disk mode only; in RAM mode it then asks you to
+> start the manager first.
 
 ### `find_silent.py`
 Finds finished encodes with no audio track, or with the video muxed twice
@@ -570,7 +576,7 @@ are checked. `--requeue` asks the running manager to delete the output and
 queue the job again, so it is safe in RAM mode.
 
 ### `update.sh` / `update.ps1`
-Pulls the latest code from git and restarts the service. Run on the manager host.
+Pull the latest code from git on the manager host. `update.sh` then restarts the `distributed-encodes.service` unit (user or system) when the code really changed; `update.ps1` asks you to restart the manager yourself. With the built-in auto-update below neither is needed.
 
 ### Built-in auto-update (no scripts needed)
 Set `MANAGER_AUTO_UPDATE = True` in `config.py` and the manager keeps itself
@@ -594,9 +600,9 @@ answering with an error), the update is refused, the reason is logged as
 The same check runs before restarting into code someone pulled by hand.
 
 **Worker FFmpeg requirements:** workers require FFmpeg **7.1+** with
-`libsvtav1` at startup. Older or unsuitable system installs are ignored and a
-pinned stable 7.1 build (BtbN release branch) is downloaded instead; git dev
-snapshots print a warning (unreleased builds have produced broken uploads).
+`libsvtav1`. They keep their own copy of the newest FFmpeg release build
+(BtbN) and use an FFmpeg already on the machine only when it is just as new
+and passes the same tests (see *Which FFmpeg the worker uses* above).
 
 ---
 
@@ -663,7 +669,7 @@ git commit -m "Sign worker <version>"
 git push
 ```
 
-(Remove the old `worker_template.py.sig` first, or answer `y` when `ssh-keygen` asks to overwrite it.) Then pull on the manager. Until the matching signature is there, workers refuse the new version and retry every ten minutes; nothing breaks. To check a signature yourself:
+(Remove the old `worker_template.py.sig` first, or answer `y` when `ssh-keygen` asks to overwrite it.) Then pull on the manager. What happens until the matching signature is there depends on `ENFORCE_UPDATE_SIGNATURES` in the worker: while it is `False` (the current setting) workers install the new version anyway and log that it had no valid signature; once it is `True` they refuse it and retry every ten minutes, and nothing breaks. To check a signature yourself:
 
 ```
 echo "fractum ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHH/vpS1Q+KoSPBObtdZYEztRqC8Nppg/mkkTsBQGG7c" > allowed_signers

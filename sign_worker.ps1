@@ -96,6 +96,13 @@ if (Has-CRLF) {
         Fail "$Script still has Windows line endings. Run: git config core.autocrlf false; then delete it and run 'git checkout -- $Script'."
     }
 }
+# Sign exactly what main serves. With an uncommitted edit or an unpushed commit
+# to the worker, the signature would be made (and verified) for this clone's
+# bytes and pushed for a file the manager does not serve.
+git diff --quiet origin/main -- $Script
+if ($LASTEXITCODE -ne 0) {
+    Fail "$Script in this clone differs from origin/main (an uncommitted or unpushed change?). Commit and push it, or undo it with 'git checkout origin/main -- $Script', then run this again."
+}
 $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $Script))
 $version = [regex]::Match($text, '(?m)^WORKER_VERSION = "([^"]+)"').Groups[1].Value
 if (-not $version) { Fail "Could not read WORKER_VERSION from $Script." }

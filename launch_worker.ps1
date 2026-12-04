@@ -8,6 +8,10 @@
 
 $ErrorActionPreference = "Stop"
 
+# Work in the folder this script is in, so the settings and the worker are
+# found again whatever folder it was started from.
+if ($PSScriptRoot) { Set-Location -LiteralPath $PSScriptRoot }
+
 Add-Type -AssemblyName Microsoft.VisualBasic
 Add-Type -AssemblyName System.Windows.Forms
 
@@ -67,34 +71,49 @@ if (-not $pythonExists) {
     try {
         $installer = "$env:TEMP\python_installer.exe"
         Invoke-WebRequest "https://www.python.org/ftp/python/3.11.9/python-3.11.9-amd64.exe" -OutFile $installer -UseBasicParsing
-        Start-Process -FilePath $installer -ArgumentList "/quiet InstallAllUsers=1 PrependPath=1 Include_test=0" -Wait
-        $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+        # For this user only: an all-users install needs administrator rights
+        # and silently did nothing on a standard account.
+        Start-Process -FilePath $installer -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_test=0" -Wait
+        $env:Path = [System.Environment]::GetEnvironmentVariable("Path","User") + ";" + [System.Environment]::GetEnvironmentVariable("Path","Machine")
+        $ver = python --version 2>&1
+        if (-not ($ver -match "Python 3")) { throw "Python is still missing" }
     } catch {
-        Show-Error "Failed to install Python."
+        Show-Error "Could not install Python automatically.`n`nInstall Python 3 from https://www.python.org (tick 'Add python.exe to PATH'), then start this again."
         exit
     }
 }
 
 # --- 3. Dependencies ---
-try { pip install requests --disable-pip-version-check | Out-Null } catch { python -m pip install requests | Out-Null }
+try { python -m pip install requests --disable-pip-version-check | Out-Null } catch {}
 
 # --- 4. Download Worker ---
 # A worker already here decides whether the download may replace it: workers
 # 3.17.0+ only accept a script signed by the project's key. (An older worker
 # does not know --install-update; argparse then exits with 2 and the download
 # is used as before.)
+# Always download to a temporary name: a download cut off half-way must never
+# become worker.py. A worker.py that is broken (left by such a download in an
+# older version of this launcher) cannot judge the new one, so it is replaced.
 try {
+    Invoke-WebRequest $WorkerUrl -OutFile "worker.py.new" -UseBasicParsing
+    $usable = $false
     if (Test-Path "worker.py") {
-        Invoke-WebRequest $WorkerUrl -OutFile "worker.py.new" -UseBasicParsing
+        try {
+            python -m py_compile worker.py | Out-Null
+            $usable = ($LASTEXITCODE -eq 0) -and ((Get-Item "worker.py").Length -gt 1000)
+        } catch { $usable = $false }
+    }
+    if ($usable) {
         python worker.py --install-update worker.py.new --manager $ManagerUrl
         if ($LASTEXITCODE -eq 2 -and (Test-Path "worker.py.new")) {
             Move-Item -Force "worker.py.new" "worker.py"
         }
-        if (Test-Path "worker.py.new") { Remove-Item -Force "worker.py.new" }
     } else {
-        Invoke-WebRequest $WorkerUrl -OutFile "worker.py" -UseBasicParsing
+        Move-Item -Force "worker.py.new" "worker.py"
     }
+    if (Test-Path "worker.py.new") { Remove-Item -Force "worker.py.new" }
 } catch {
+    if (Test-Path "worker.py.new") { Remove-Item -Force "worker.py.new" -ErrorAction SilentlyContinue }
     if (-not (Test-Path "worker.py")) {
         Show-Error "Could not download worker script.`nCheck internet connection."
         exit

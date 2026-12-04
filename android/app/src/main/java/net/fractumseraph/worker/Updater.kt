@@ -24,8 +24,9 @@ import java.security.MessageDigest
  * it with PackageInstaller. Android asks the user to confirm the first update
  * (the app was installed by a browser); after that the app is its own
  * installer and, on Android 12+, later updates can install without asking.
- * An update is never installed while the worker is encoding: installing
- * restarts the app, so it waits until the worker is idle, waiting or paused.
+ * An update is never installed while the worker has work in hand: installing
+ * restarts the app, which would throw that work away. The worker is asked to
+ * take no new work, and the update is installed once it has none.
  */
 object Updater {
     private const val RELEASES = "https://github.com/FractumSeraph/DistributedEncodes/releases/latest/download"
@@ -39,6 +40,25 @@ object Updater {
     /** One line for the screen. */
     @Volatile var status: String = ""
     @Volatile private var busy = false
+
+    // No new install session before this time (elapsed-realtime clock). A
+    // session that was handed to Android stays "in flight" until
+    // InstallReceiver hears back; without this the service's 5-second tick
+    // created a new session, copied the whole APK and prompted again every
+    // time, until Android refused more sessions.
+    @Volatile private var holdUntil = 0L
+    private const val IN_FLIGHT_MS = 30 * 60 * 1000L
+    private const val AFTER_PROMPT_OR_FAILURE_MS = 6 * 3600 * 1000L
+
+    private fun elapsed() = android.os.SystemClock.elapsedRealtime()
+
+    /** InstallReceiver: the session ended without installing, or is waiting
+     *  for the user. Try again later (never = until the app restarts or the
+     *  user taps "Check for app update"), and let the worker take work again. */
+    fun installNotDone(never: Boolean) {
+        holdUntil = if (never) Long.MAX_VALUE else elapsed() + AFTER_PROMPT_OR_FAILURE_MS
+        try { WorkerApp.py.callAttr("hold", false) } catch (_: Exception) {}
+    }
 
     fun currentCode(c: Context): Long {
         val pi = c.packageManager.getPackageInfo(c.packageName, 0)
@@ -65,6 +85,7 @@ object Updater {
         }
         if (busy) return
         busy = true
+        if (userAsked) holdUntil = 0L
         val app = c.applicationContext
         Thread {
             try {
@@ -100,24 +121,38 @@ object Updater {
         installIfIdle(c)
     }
 
-    /** Install a downloaded update now if the worker is not encoding. */
+    /** Install a downloaded update now if the worker has no work in hand. */
     fun installIfIdle(c: Context) {
         val apk = pending(c)
         if (!apk.exists()) return
+        if (elapsed() < holdUntil) return        // a session is in flight, or it just failed
         val name = try { JSONObject(pendingInfo(c).readText()).optString("name") } catch (_: Exception) { "" }
         val code = try { JSONObject(pendingInfo(c).readText()).optLong("code") } catch (_: Exception) { 0L }
         if (code in 1..currentCode(c)) {         // already installed
             apk.delete(); pendingInfo(c).delete(); return
         }
-        val encoding = try {
-            val st = JSONObject(WorkerApp.py.callAttr("get_state").toString())
-            st.optBoolean("running") && WorkerService.lastPauseReason == null
+        // "busy": some job slot holds a job (encoding, paused, downloading or
+        // uploading). A paused encode is work in hand too.
+        val working = try {
+            JSONObject(WorkerApp.py.callAttr("get_state").toString()).optBoolean("busy")
         } catch (_: Exception) { false }
-        if (encoding) {
-            status = "App $name is ready; it installs when the current encode is finished or paused"
+        if (working) {
+            // Take no new work, so that it comes to an end even on a device
+            // that is always plugged in and never idle.
+            try { WorkerApp.py.callAttr("hold", true) } catch (_: Exception) {}
+            status = "App $name is ready; it installs when the work in hand is finished"
             return
         }
-        install(c, apk, name)
+        holdUntil = elapsed() + IN_FLIGHT_MS
+        val app = c.applicationContext
+        Thread {
+            try {
+                install(app, apk, name)
+            } catch (e: Exception) {
+                status = "Update could not be installed: ${e.message ?: e.javaClass.simpleName}"
+                installNotDone(never = false)
+            }
+        }.start()
     }
 
     private fun install(c: Context, apk: File, name: String) {
@@ -222,13 +257,19 @@ class InstallReceiver : BroadcastReceiver() {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 @Suppress("DEPRECATION")
                 val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                // The prompt and its notification stay until the user answers;
+                // do not ask again every few seconds.
+                Updater.installNotDone(never = false)
                 if (confirm != null) Updater.askUser(c, confirm)
             }
             PackageInstaller.STATUS_SUCCESS -> Updater.status = "Update installed"
             else -> {
                 val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "status $st"
-                Updater.status = if (st == PackageInstaller.STATUS_FAILURE_CONFLICT ||
-                                     st == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE)
+                val wrongCopy = st == PackageInstaller.STATUS_FAILURE_CONFLICT ||
+                                st == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE
+                // A copy signed with another key can never be replaced: stop trying.
+                Updater.installNotDone(never = wrongCopy)
+                Updater.status = if (wrongCopy)
                     "Update could not replace this copy ($msg). If this is a test build, uninstall it once and install the app from the GitHub releases."
                 else "Update failed: $msg"
             }

@@ -43,6 +43,9 @@ COMPLETED_DIRECTORY = getattr(config, 'COMPLETED_DIRECTORY', './completed_media'
 REMOTE_SOURCE_URL   = getattr(config, 'REMOTE_SOURCE_URL', None)
 WORKER_SECRET       = getattr(config, 'WORKER_SECRET', '')
 DB_MODE             = getattr(config, 'DB_MODE', 'disk')
+SERVER_PORT         = getattr(config, 'SERVER_PORT', 5000)
+ADMIN_USER          = getattr(config, 'ADMIN_USER', 'admin')
+ADMIN_PASS          = getattr(config, 'ADMIN_PASS', '')
 
 import sqlite3
 
@@ -83,6 +86,8 @@ def main():
                          "needing re-encode. OFF by default, because outputs are "
                          "normally moved off-server for storage — a missing file is "
                          "expected, not a defect.")
+    ap.add_argument('--manager-url', default=f"http://127.0.0.1:{SERVER_PORT}",
+                    help="Where the manager listens on this machine (default: http://127.0.0.1:<SERVER_PORT>).")
     ap.add_argument('--tolerance-pct', type=float, default=5.0,
                     help="Allowed shortfall as %% of source duration (default 5).")
     ap.add_argument('--min-tolerance', type=float, default=10.0,
@@ -97,7 +102,7 @@ def main():
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
         "SELECT id, source_type, source_url, source_duration_sec "
-        "FROM jobs WHERE status='completed' AND id NOT LIKE 'HISTORY_%' ORDER BY id"
+        "FROM jobs WHERE status='completed' AND id NOT GLOB 'HISTORY_[0-9]*' ORDER BY id"
     ).fetchall()
 
     print(f"[*] Checking {len(rows)} completed job(s)...\n")
@@ -183,21 +188,33 @@ def main():
         conn.close()
         return
 
-    # RAM mode: the live DB is in /dev/shm and the manager overwrites the disk
-    # file every ~60s, so an external write here would be lost. The manager
-    # must be stopped first; on restart it loads the (now newer) disk copy.
-    if DB_MODE == 'ram':
-        print("\n[!] DB_MODE='ram' detected.")
-        print("    A write here will be CLOBBERED by the running manager's RAM->disk sync.")
-        print("    STOP the manager before using --requeue, then start it again after.")
-        print("    (Alternatively, leave the manager running and re-queue each job above")
-        print("     from the admin panel's RETRY button — that goes through the live DB.)")
-        resp = input("    Proceed with the disk write anyway? [y/N]: ").strip().lower()
-        if resp != 'y':
-            print("[*] Aborted. No changes made.")
-            conn.close()
-            return
+    # A running manager does the re-queue itself (the admin panel's "retry"
+    # action): that is the only way that works in RAM mode, where the live
+    # database is not the file on disk, and it is the tidy way in disk mode.
+    manager_url = args.manager_url.rstrip('/')
+    if _manager_running(manager_url):
+        conn.close()
+        done = 0
+        for jid in to_fix:
+            err = _manager_retry(manager_url, jid)
+            if err:
+                print(f"  [!] {jid}: {err}")
+                if '401' in err or 'unreachable' in err:
+                    print("      Stopping: the manager did not accept the admin login or went away.")
+                    break
+            else:
+                done += 1
+        print(f"[+] The manager re-queued {done} of {len(to_fix)} job(s). They will re-encode on the next worker poll.")
+        return
 
+    if DB_MODE == 'ram':
+        print(f"\n[!] The manager does not answer at {manager_url}, and this server uses RAM mode, where")
+        print("    editing the database file directly does not work (the manager loads or overwrites it).")
+        print("    Start the manager and run this again, or pass --manager-url.")
+        conn.close()
+        return
+
+    # Disk mode with the manager stopped: edit the database file directly.
     from datetime import datetime
     c = conn.cursor()
     for jid in to_fix:
@@ -211,9 +228,33 @@ def main():
                   "last_updated=? WHERE id=?", (datetime.now(), jid))
     conn.commit()
     conn.close()
-    print(f"[+] Re-queued {len(to_fix)} job(s). They will re-encode on the next worker poll.")
-    print("[*] If the manager runs with DB_MODE='ram', restart it so it reloads the DB,")
-    print("    or trigger a rescan from the admin panel.")
+    print(f"[+] The manager is not running; re-queued {len(to_fix)} job(s) in {DB_FILE}.")
+
+
+def _manager_running(manager_url):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(manager_url + '/api/ping', timeout=10) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _manager_retry(manager_url, job_id):
+    """Ask the running manager to queue the job again. '' on success, else the reason."""
+    import base64, json, urllib.error, urllib.request
+    req = urllib.request.Request(manager_url + '/api/admin_action', method='POST',
+                                 data=json.dumps({"job_id": job_id, "action": "retry"}).encode())
+    req.add_header('Content-Type', 'application/json')
+    req.add_header('Origin', manager_url)                  # the manager's same-origin check
+    req.add_header('Authorization', 'Basic ' + base64.b64encode(f"{ADMIN_USER}:{ADMIN_PASS}".encode()).decode())
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return '' if resp.status == 200 else f"HTTP {resp.status}"
+    except urllib.error.HTTPError as e:
+        return f"HTTP {e.code} {e.read()[:120].decode('utf-8', 'replace')}"
+    except Exception as e:
+        return f"unreachable ({e})"
 
 
 if __name__ == "__main__":

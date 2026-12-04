@@ -4023,15 +4023,24 @@ def install_script():
     wallet = sanitize_wallet(request.args.get('wallet'))
     wallet_arg = f' --wallet "{wallet}"' if wallet else ''
     series_arg = f' --series-id "{s_id}"' if s_id else ''
+    # Single-quoted for bash: inside double quotes a "$", a backtick or a
+    # backslash in the token would be expanded and the worker would get a
+    # different token than the one the manager checks.
+    import shlex
+    secret_q = shlex.quote(WORKER_SECRET)
     script = f"""#!/bin/bash
 # Fractum worker bootstrap (served by the manager).
 # Root is only used to install packages. The worker itself runs as the user
 # who typed the command, in ~/FractumWorker, so re-running this line later
 # finds the same folder (saved name, partial encodes) and nothing it writes
-# is owned by root. Set FRACTUM_DIR to use a different folder.
+# is owned by root. For a different folder set FRACTUM_DIR on the bash side
+# of the pipe:  curl ... | FRACTUM_DIR=/path bash   (or: | sudo FRACTUM_DIR=/path bash)
 SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 if [ -x "$(command -v apt-get)" ]; then $SUDO apt-get update -qq && $SUDO apt-get install -y ffmpeg python3 python3-requests python3-venv curl; fi
-if [ -x "$(command -v dnf)" ]; then $SUDO dnf install -y ffmpeg python3 python3-requests curl; fi
+# dnf installs all or nothing: on distributions without an ffmpeg package (RHEL
+# and its rebuilds without RPM Fusion) asking for it left Python uninstalled
+# too. The worker downloads its own FFmpeg, so the system one is only a bonus.
+if [ -x "$(command -v dnf)" ]; then $SUDO dnf install -y python3 python3-requests; $SUDO dnf install -y ffmpeg >/dev/null 2>&1 || true; fi
 
 RUN_USER="${{SUDO_USER:-$(id -un)}}"
 RUN_HOME="$(getent passwd "$RUN_USER" 2>/dev/null | cut -d: -f6)"
@@ -4052,7 +4061,7 @@ else
     exit 1
 fi
 echo "[*] Worker folder: $WORKDIR (running as $RUN_USER)"
-as_user env WORKER_SECRET="{WORKER_SECRET}" python3 worker.py --username "{u}" --workername "{w}" --jobs {j} --manager "{SERVER_URL_DISPLAY}"{series_arg}{wallet_arg}
+as_user env WORKER_SECRET={secret_q} python3 worker.py --username "{u}" --workername "{w}" --jobs {j} --manager "{SERVER_URL_DISPLAY}"{series_arg}{wallet_arg}
 """
     return Response(script, mimetype='text/x-shellscript')
 
@@ -4128,8 +4137,21 @@ Write-Host "[*] Using $("$(& $Py --version 2>&1)".Trim())" -ForegroundColor Gree
 & $Py -m pip install --disable-pip-version-check --quiet requests | Out-Null
 
 # --- 4. Download the latest worker ---
+# To a temporary name first, so a download that fails or is cut off leaves a
+# worker.py that is already here usable.
 Write-Host "[*] Downloading worker.py..."
-Invoke-WebRequest "__BASE__/dl/worker" -OutFile "worker.py" -UseBasicParsing
+try {
+    Invoke-WebRequest "__BASE__/dl/worker" -OutFile "worker.py.new" -UseBasicParsing
+    Move-Item -Force "worker.py.new" "worker.py"
+} catch {
+    Remove-Item "worker.py.new" -ErrorAction SilentlyContinue
+    if (Test-Path "worker.py") {
+        Write-Host "[!] Could not download the latest worker; starting the copy already here." -ForegroundColor Yellow
+    } else {
+        Write-Host "[!] Could not download the worker from __BASE__. Check the connection and try again." -ForegroundColor Red
+        return
+    }
+}
 
 # --- 5. Run it ---
 $env:WORKER_SECRET = '__SECRET__'
@@ -6162,7 +6184,7 @@ def admin_action():
                                        penalize=False, disable_chunking=False)
             elif action == 'archive_history':
                 ts = int(time.time())
-                c.execute("SELECT id FROM jobs WHERE status='completed' AND id NOT LIKE 'HISTORY_%'")
+                c.execute("SELECT id FROM jobs WHERE status='completed' AND id NOT GLOB 'HISTORY_[0-9]*'")
                 rows = c.fetchall()
                 for (jid,) in rows:
                     new_id = f"HISTORY_{ts}_{jid}"

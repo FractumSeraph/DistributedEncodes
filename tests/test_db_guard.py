@@ -26,9 +26,14 @@ from datetime import datetime, timedelta
 from urllib.parse import quote
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-PATCHED = sys.argv[1] if len(sys.argv) > 1 else os.path.join(_HERE, os.pardir, 'manager.py')
-ORIGINAL = sys.argv[2] if len(sys.argv) > 2 else None
-del sys.argv[1:]
+# Arguments are only taken as paths when they are files, so that
+# "python -m unittest discover -s tests" (whose own arguments are in sys.argv)
+# tests ../manager.py too.
+_paths = [a for a in sys.argv[1:3] if os.path.isfile(a)] if __name__ == '__main__' else []
+PATCHED = _paths[0] if _paths else os.path.join(_HERE, os.pardir, 'manager.py')
+ORIGINAL = _paths[1] if len(_paths) > 1 else None
+if __name__ == '__main__':
+    del sys.argv[1:]
 
 
 def load(path, guard=True):
