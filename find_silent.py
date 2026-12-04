@@ -20,9 +20,9 @@ Run from the same directory as config.py (like the other utility scripts):
     python3 find_silent.py --requeue    # also re-encode the defective ones
 
 Detection: every .mp4 under COMPLETED_DIRECTORY is read with ffprobe. A file
-is DEFECTIVE when it has more than one video track, when it has no audio
-track and the job's stored source information says the source has one, or when
-it is more than 3 seconds longer than its source. A file with no audio whose
+is DEFECTIVE when it has no picture, more than one video track, no audio
+track although the job's stored source information says the source has one,
+or when it is more than 3 seconds longer than its source. A file with no audio whose
 source is not known to have audio (a silent film, or a job from before that
 information was stored) is listed separately as UNKNOWN and is only re-queued
 with --include-unknown. Files without subtitles are listed as SUBTITLES MISSING
@@ -186,7 +186,9 @@ def main():
         video, audio, subs, vdur, adur = res
         if subs == 0 and src_subs:
             nosubs.append((rel, job_id, status, "no subtitles (the source has text subtitles)"))
-        if video == 1 and src_dur and max(vdur, adur) > src_dur + 3.0:
+        if video == 0 or (video == 1 and vdur <= 0 and adur > 0):
+            defective.append((rel, job_id, status, "no picture (no video track, or an empty one)"))
+        elif video == 1 and src_dur and max(vdur, adur) > src_dur + 3.0:
             defective.append((rel, job_id, status,
                               f"{max(vdur, adur) - src_dur:.0f}s longer than its source "
                               "(a stretched join in a resumed encode)"))
