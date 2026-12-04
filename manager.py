@@ -1115,6 +1115,7 @@ def _record_earning(conn, wallet, worker_id, job_id, kind, chunk_index, minutes,
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (datetime.now(), wallet, worker_id, job_id, kind, chunk_index, round(float(minutes), 3),
          1 if provisional else 0))
+    _note_machine_success(worker_id)
 
 def _void_provisional_chunk_credit(conn, job_id):
     """Cancel chunk credit that never became part of a finished file.
@@ -1898,6 +1899,131 @@ def _note_worker_job_source_failure(worker_id, job_id):
                           f"not giving it to that machine for {WORKER_JOB_EXCLUDE_SEC // 3600} h "
                           "so another worker can take it.", job_id)
 
+# One machine must not be able to fail a job to death by itself. On
+# 2026-11-21 a single browser worker failed 14 jobs five times each in one
+# evening and every one of them ended up permanently_failed, although any
+# other worker could have encoded them. Two rules, both about failures that
+# COUNT against a job (source-read failures and worker aborts never do):
+#   1. a machine that fails the same job twice is not given that job again
+#      for a week, so reaching the 5 failures that end a job takes at least
+#      three different machines;
+#   2. a machine that fails four different jobs in a row with no accepted
+#      upload in between gets no work for an hour (doubling up to 12 h),
+#      because by then the problem is the machine, not the jobs.
+# Kept in a small file so a manager restart does not forget it.
+WORKER_JOB_FAIL_EXCLUDE_AFTER = 2
+WORKER_JOB_FAIL_EXCLUDE_SEC = 7 * 86400
+MACHINE_SICK_AFTER_JOBS = 4
+MACHINE_SICK_BASE_SEC = 3600
+MACHINE_SICK_MAX_SEC = 12 * 3600
+_WJ_COUNTED = {}                       # (machine, job_id) -> [counted failure times]
+_MACHINE_HEALTH = {}                   # machine -> {"jobs": [...], "level": n, "until": t}
+_WJ_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'worker_exclusions.json')
+
+def _save_wj_state():
+    """Write the exclusions and machine pauses to disk (best effort)."""
+    now = time.time()
+    try:
+        with _WJ_LOCK:
+            state = {
+                "excluded": [[m, j, t] for (m, j), t in _WJ_EXCLUDED.items() if t > now],
+                "machines": {m: {"level": h.get("level", 0), "until": h.get("until", 0)}
+                             for m, h in _MACHINE_HEALTH.items() if h.get("until", 0) > now},
+            }
+        tmp = _WJ_STATE_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(state, f)
+        os.replace(tmp, _WJ_STATE_FILE)
+    except Exception:
+        pass
+
+def _load_wj_state():
+    now = time.time()
+    try:
+        with open(_WJ_STATE_FILE) as f:
+            state = json.load(f)
+        with _WJ_LOCK:
+            for m, j, t in state.get("excluded", []):
+                if isinstance(t, (int, float)) and t > now:
+                    _WJ_EXCLUDED[(str(m), str(j))] = float(t)
+            for m, h in (state.get("machines") or {}).items():
+                if float(h.get("until", 0)) > now:
+                    _MACHINE_HEALTH[str(m)] = {"jobs": [], "level": int(h.get("level", 0)),
+                                               "until": float(h["until"])}
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"[!] Could not read {os.path.basename(_WJ_STATE_FILE)}: {e}")
+
+_load_wj_state()
+
+def _note_worker_job_failure(worker_id, job_id):
+    """A failure that counted against job_id was reported by worker_id."""
+    if not worker_id or not job_id:
+        return
+    machine = _machine_of(worker_id)
+    key = (machine, job_id)
+    now = time.time()
+    excluded = paused = 0
+    with _WJ_LOCK:
+        times = [t for t in _WJ_COUNTED.get(key, []) if now - t < WORKER_JOB_FAIL_EXCLUDE_SEC] + [now]
+        _WJ_COUNTED[key] = times
+        if len(times) >= WORKER_JOB_FAIL_EXCLUDE_AFTER:
+            _WJ_COUNTED.pop(key, None)
+            if _WJ_EXCLUDED.get(key, 0) < now + WORKER_JOB_FAIL_EXCLUDE_SEC - 60:
+                excluded = len(times)
+            _WJ_EXCLUDED[key] = now + WORKER_JOB_FAIL_EXCLUDE_SEC
+        for d in (_WJ_COUNTED, _WJ_EXCLUDED):      # bound memory
+            if len(d) > 5000:
+                for k in sorted(d, key=lambda k: d[k][-1] if isinstance(d[k], list) else d[k])[:1000]:
+                    d.pop(k, None)
+        h = _MACHINE_HEALTH.setdefault(machine, {"jobs": [], "level": 0, "until": 0})
+        if job_id not in h["jobs"]:
+            h["jobs"].append(job_id)
+        if len(h["jobs"]) >= MACHINE_SICK_AFTER_JOBS and h["until"] <= now:
+            h["level"] = min(h.get("level", 0) + 1, 8)
+            paused = min(MACHINE_SICK_BASE_SEC * 2 ** (h["level"] - 1), MACHINE_SICK_MAX_SEC)
+            h["until"] = now + paused
+            h["jobs"] = []
+        if len(_MACHINE_HEALTH) > 2000:
+            for m in sorted(_MACHINE_HEALTH, key=lambda m: _MACHINE_HEALTH[m].get("until", 0))[:500]:
+                _MACHINE_HEALTH.pop(m, None)
+    if excluded or paused:
+        _save_wj_state()
+    if excluded:
+        log_event("WARN", f"{machine} failed this job {excluded} times; not giving it to that machine "
+                          f"for {WORKER_JOB_FAIL_EXCLUDE_SEC // 86400} days so other workers decide whether "
+                          "the job or the machine is the problem.", job_id)
+    if paused:
+        log_event("WARN", f"{machine} failed {MACHINE_SICK_AFTER_JOBS} different jobs in a row with nothing "
+                          f"accepted in between; giving it no work for {paused // 60} minutes.")
+
+def _note_machine_success(worker_id):
+    """An upload from this machine was accepted: it is healthy."""
+    if not worker_id:
+        return
+    with _WJ_LOCK:
+        h = _MACHINE_HEALTH.get(_machine_of(worker_id))
+        if h and h.get("until", 0) <= time.time():
+            _MACHINE_HEALTH.pop(_machine_of(worker_id), None)
+
+def _clear_job_exclusions(job_id=None):
+    """An admin retried job_id (None: every failed job): every machine may
+    take it again."""
+    with _WJ_LOCK:
+        for d in (_WJ_EXCLUDED, _WJ_COUNTED, _WJ_FAILS):
+            for k in [k for k in d if job_id is None or k[1] == job_id]:
+                d.pop(k, None)
+    _save_wj_state()
+
+def _machine_paused_for(worker_id):
+    """Seconds this worker's machine still gets no work (0 = not paused)."""
+    if not worker_id:
+        return 0
+    with _WJ_LOCK:
+        h = _MACHINE_HEALTH.get(_machine_of(worker_id))
+        return max(0, int(h["until"] - time.time())) if h else 0
+
 # Queued LOCAL jobs whose file is not on disk (e.g. a folder taken down for a
 # while). Handing them out only produced 404 loops on workers and pushed the
 # jobs to permanently_failed; they are skipped instead and offered again once
@@ -1981,6 +2107,7 @@ def _register_chunk_failure(job_id, kind, chunk_index, worker_id, reason):
         finally:
             conn.close()
     log_event("WARN", f"Chunk {kind}#{chunk_index} failed on {worker_id}: {reason}", job_id)
+    _note_worker_job_failure(worker_id, job_id)
 
 # A source that could not be probed this time is not a property of the file.
 # The probe runs over HTTP with a 20s budget (it sits inside a /get_chunk
@@ -4137,6 +4264,11 @@ def get_job():
             
         return jsonify({"status": "empty", "message": "Update Required"}), 200
 
+    _paused = _machine_paused_for(worker_id)
+    if _paused:
+        return jsonify({"status": "empty",
+                        "message": f"Paused after repeated failures ({_paused // 60 + 1} min left)"})
+
     search_phases = []
     # Only offer remote jobs to updated clients (Redundant now due to enforcement above, but kept safe)
     if REMOTE_SOURCE_URL and is_version_sufficient(worker_version, "1.9.0"): 
@@ -4275,6 +4407,11 @@ def get_chunk():
         return jsonify({"status": "empty", "message": "Unauthorized"}), 403
     if not is_version_sufficient(worker_version, MIN_CLIENT_VERSION):
         return jsonify({"status": "empty", "message": "Update Required"}), 200
+    _paused = _machine_paused_for(worker_id)
+    if _paused:
+        # "retry" so the worker waits here instead of falling through to /get_job.
+        return jsonify({"status": "retry", "wait": min(_paused, 60),
+                        "message": f"Paused after repeated failures ({_paused // 60 + 1} min left)"})
 
     try:
         folder_filter = _resolve_folder_filter(series_id)
@@ -4716,6 +4853,7 @@ def upload_result():
                     conn.commit()
                 finally:
                     conn.close()
+            _note_worker_job_failure(worker_id, job_id)
             return jsonify({"status": "error", "message": reason}), 400
 
         save_path = os.path.abspath(os.path.join(COMPLETED_DIRECTORY, new_filename))
@@ -5357,6 +5495,7 @@ def report_status():
 
     _source_unreadable = False
     _src_fail_job = None
+    _counted_fail = False
     with db_lock:
         conn = db_handler.get_connection()
         try:
@@ -5396,9 +5535,10 @@ def report_status():
             elif status == 'failed':
                 # Only count the failure if this worker actually owned the job
                 # (the UPDATE above changed the row). Re-read to confirm.
-                conn.execute("UPDATE jobs SET fail_count = COALESCE(fail_count, 0) + 1 "
-                             "WHERE id=? AND COALESCE(chunked, 0)=0 AND worker_id=? AND status='failed'",
-                             (job_id_val, worker_id))
+                _cur = conn.execute("UPDATE jobs SET fail_count = COALESCE(fail_count, 0) + 1 "
+                                    "WHERE id=? AND COALESCE(chunked, 0)=0 AND worker_id=? AND status='failed'",
+                                    (job_id_val, worker_id))
+                _counted_fail = _cur.rowcount > 0
                 conn.execute("UPDATE jobs SET status='permanently_failed' WHERE id=? AND COALESCE(fail_count, 0) >= 5 AND status='failed'", (job_id_val,))
             conn.commit()
         finally:
@@ -5407,6 +5547,8 @@ def report_status():
         _note_source_failure()
     if _src_fail_job:
         _note_worker_job_source_failure(*_src_fail_job)
+    if _counted_fail:
+        _note_worker_job_failure(worker_id, job_id_val)
     return jsonify({"status": "received"})
 
 @app.route('/api/stats')
@@ -6044,6 +6186,12 @@ def admin_action():
     # busy timeout (60s) WITH db_lock held, freezing every worker endpoint.
     for _msg in post_commit_logs:
         log_event("WARN", _msg)
+
+    # A retry by the admin gives every machine a fresh start on that job.
+    if action in ('retry', 'retry_purge') and job_id:
+        _clear_job_exclusions(job_id)
+    elif action == 'retry_all_failed':
+        _clear_job_exclusions(None)
 
     if action == 'purge_queue':
         # A deliberate shrink of the jobs table: write it to disk now and tell
