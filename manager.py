@@ -3934,6 +3934,10 @@ as_user env WORKER_SECRET="{WORKER_SECRET}" python3 worker.py --username "{u}" -
 WINDOWS_INSTALL_PS = r"""# Fractum Worker - Windows bootstrap (served by the manager)
 # Usage:  irm __BASE__/install/windows | iex
 $ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 draws a progress bar for every download, which makes
+# them many times slower; and old Windows 10 builds do not offer TLS 1.2 by default.
+$ProgressPreference = "SilentlyContinue"
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 
 Write-Host ""
 Write-Host "=== Fractum Distributed Encoder :: Worker Setup ===" -ForegroundColor Cyan
@@ -3946,8 +3950,12 @@ Set-Location $WorkDir
 
 # --- 1. Username + worker name (defaults to this computer's name); skipped when a saved config exists ---
 $UserArgs = @()
+$Saved = $null
 if (Test-Path "worker_config.json") {
-    Write-Host "[*] Found worker_config.json - reusing the saved identity." -ForegroundColor Green
+    try { $Saved = Get-Content "worker_config.json" -Raw | ConvertFrom-Json } catch {}
+}
+if ($Saved -and $Saved.username -and $Saved.workername) {
+    Write-Host "[*] Welcome back, $($Saved.username) - using the saved name for this computer ($($Saved.workername))." -ForegroundColor Green
 } else {
     $FractumUser = ""
     while ([string]::IsNullOrWhiteSpace($FractumUser)) {
