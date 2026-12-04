@@ -1613,6 +1613,51 @@ def _parse_rate(rate_str):
     except (ValueError, ZeroDivisionError):
         return 0.0
 
+def _duration_without_subtitle_overrun(data, fmt_dur):
+    """The length of the film itself when a subtitle line outlasts it.
+
+    A container's duration is the end of its last packet, subtitles included.
+    One subtitle line with an absurd end time (in "Love Ranch" it ends 17
+    minutes after the film does) therefore stretches the duration: the job is
+    planned with chunks that do not exist, and a complete encode is rejected
+    as truncated. When the container claims more than its longest video or
+    audio stream, that stream's length is the real one. Stream lengths come
+    from the stream itself or, in Matroska, from its DURATION tag; when
+    neither is there, the container's figure is kept."""
+    try:
+        streams = data.get('streams', [])
+        if not any(s.get('codec_type') == 'subtitle' for s in streams):
+            return fmt_dur
+        best = 0.0
+        for s in streams:
+            if s.get('codec_type') not in ('video', 'audio'):
+                continue
+            if (s.get('disposition') or {}).get('attached_pic'):
+                continue
+            val = 0.0
+            try:
+                val = float(s.get('duration') or 0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if val <= 0:
+                tag = ''
+                for k, v in (s.get('tags') or {}).items():
+                    if k.upper().startswith('DURATION'):
+                        tag = str(v)
+                        break
+                parts = tag.split(':')
+                if len(parts) == 3:
+                    try:
+                        val = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+                    except ValueError:
+                        val = 0.0
+            best = max(best, val)
+        if best > 0 and fmt_dur > best + max(5.0, 0.01 * best):
+            return best
+    except Exception:
+        pass
+    return fmt_dur
+
 def _probe_media(src, timeout=60):
     """ffprobe a local path or URL. Returns a dict with duration/stream layout,
     or None on failure."""
@@ -1632,6 +1677,7 @@ def _probe_media(src, timeout=60):
         dur = float(data.get('format', {}).get('duration') or 0)
         if dur <= 0:
             return None
+        dur = _duration_without_subtitle_overrun(data, dur)
         try:
             format_start = float(data.get('format', {}).get('start_time') or 0)
         except (TypeError, ValueError):
