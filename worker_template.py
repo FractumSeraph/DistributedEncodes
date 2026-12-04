@@ -677,6 +677,10 @@ if HAS_TEXTUAL:
 
         BINDINGS = [  # type: ignore[assignment]
             Binding("p", "request_pause", "Pause", show=True, priority=True),
+            # In the TUI the terminal is in raw mode, so Ctrl+C is a key, not
+            # a signal: without this it did nothing (or, on older Textual,
+            # closed the screen and left the encoders running).
+            Binding("ctrl+c", "request_pause", "Pause", show=False, priority=True),
             Binding("q", "request_quit",  "Quit", show=True, priority=True),
         ]
         # Textual's command palette (ctrl+p) has nothing useful here and its

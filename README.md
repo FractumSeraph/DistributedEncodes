@@ -39,6 +39,7 @@ Encoded output is intended for [https://vsv.fractumseraph.net/](https://vsv.frac
 | `--watermark` | off | Burn `@FractumSeraph` text into the video |
 | `--no-tui` | off | Plain terminal output instead of the TUI |
 | `--force-tui` | off | Force the TUI on even when auto-detection disables it |
+| `--tty-keys` | off | TUI: also read keys straight from the terminal. Only for SSH/tmux setups where `P` and `Q` do nothing; with it on, other keys and the mouse can misbehave and the worker may need a key press to exit |
 | `--max-size-mb N` | `0` (no limit) | Skip source files larger than N MB |
 | `--local-source DIR` | *(none)* | Read source files directly from disk instead of HTTP — useful when the worker runs on the same machine as the manager |
 | `--no-chunks` | off | Opt out of chunked encoding — always take whole files |
@@ -301,6 +302,7 @@ All available options are documented in `config.py.example`.
 **RAM mode and database safety.** With `DB_MODE = 'ram'` the live database is `/dev/shm/encoding_jobs.db`, copied to the disk file every minute and into `db_backups/` on a schedule.
 
 - **Enable lingering** if the manager runs under a normal login account: `sudo loginctl enable-linger <account>`. Without it, systemd-logind deletes that account's files in `/dev/shm` when its last login session ends (for example an SSH logout) while the manager keeps running. The manager prints a warning at start-up when lingering is off.
+- **At start-up a good RAM copy is never replaced by a bad disk copy.** A RAM copy that survived the restart is kept (and written to disk) when it is newer, or when the disk copy is missing, empty, damaged or holds far fewer jobs. The disk copy is read through SQLite, so a file left half-written by a stop during a sync is repaired from its `-wal`. A disk file that is simply newer wins, which is how a restored backup is loaded; to load a disk copy the manager refuses, delete `/dev/shm/<DB_FILE>*` first.
 - **A lost RAM database is reloaded from the disk copy** by the next request or the next sync, and logged as `DB RELOADED FROM DISK`. Changes since the last sync (up to a minute) are lost.
 - **A wiped database never replaces a good one** (`DB_SHRINK_GUARD`, on by default). A copy with no `jobs` table, or with under half the jobs of a copy holding 100 or more, is not written to disk by the sync (`DB SYNC REFUSED`), not "recovered" at start-up (it is kept as `encoding_jobs.db.rejected_ram`), and not written to `db_backups/`. The admin panel's *Purge Queue* is exempt. Set `DB_SHRINK_GUARD = False` only while removing most jobs by hand with an outside script.
 - **`/api/health`** reads the database and answers 503 when it cannot, when the disk sync is being refused, or when no sync has been written for five minutes. Point an uptime monitor at it (`/api/ping` answers even with a broken database).
@@ -632,6 +634,7 @@ and passes the same tests (see *Which FFmpeg the worker uses* above).
 - **Chunked jobs** additionally track per-chunk state in a `chunks` table (`pending` → `processing` → `completed`), and the job completes when the manager assembles the chunks.
 - **Upgrades are queue-safe:** all database changes are additive (`CREATE TABLE IF NOT EXISTS` / `ALTER TABLE ADD COLUMN`), so updating the manager never drops or rewrites the existing job queue.
 - **Permanent failures:** jobs that fail 5 times are marked `permanently_failed` and excluded from the queue. An admin can re-enable them via *Reset Failed* in the admin panel.
+- **One machine cannot fail a job to death.** A machine that fails the same job twice (failures that count: not source-read failures, not a worker that was stopped) is not given that job again for 7 days, so the 5 failures take at least three machines. A machine that fails four different jobs in a row with nothing accepted in between gets no work for an hour, doubling up to 12 hours; an accepted upload clears it. Both are logged, kept across restarts in `worker_exclusions.json`, and cleared for a job by the admin's *retry* (for all jobs by *Reset Failed*).
 - **Stale jobs** (no heartbeat for 4 hours) are automatically reset to `queued` by the maintenance loop.
 - **Upload verification:** The manager runs `ffprobe` on every uploaded file and rejects anything that isn't AV1 at 480p.
 - **Cheating detection:** The manager parses the uploaded FFmpeg log to verify the correct codec and preset were used.
