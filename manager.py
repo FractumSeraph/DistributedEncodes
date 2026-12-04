@@ -347,6 +347,61 @@ class DatabaseHandler:
                 print("[!] DB Mode: RAM requested but not supported on this OS/Config. Falling back to DISK.")
                 self.mode = 'disk'
 
+    def _inspect(self, path):
+        """(job rows or None, healthy) for a database file. healthy is False
+        when the file exists but cannot be read as a database or fails
+        SQLite's quick_check. A missing or empty file is (None, True)."""
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                return None, True
+            conn = self._open_readonly(path)
+            try:
+                res = conn.execute("PRAGMA quick_check").fetchone()
+                if not res or res[0] != 'ok':
+                    return self._count_jobs(conn), False
+                return self._count_jobs(conn), True
+            finally:
+                conn.close()
+        except Exception:
+            return None, False
+
+    def _copy_database(self, src_path, dst_path):
+        """Copy a database THROUGH SQLite (the backup API) to a temporary name
+        and move it into place. Never a raw file copy: the disk copy is a
+        WAL-mode database whose newest pages can still be in its -wal (when
+        the manager stopped while a sync was being checkpointed, the main
+        file alone is half old, half new), and a raw copy in place also pulled
+        the file out from under a manager process that was still serving.
+        Returns the number of jobs in the copy (None: no jobs table)."""
+        tmp = dst_path + '.load'
+        for stale in (tmp, tmp + '-wal', tmp + '-shm'):
+            if os.path.exists(stale): os.remove(stale)
+        src = self._open_readonly(src_path)
+        try:
+            dst = sqlite3.connect(tmp)
+            try:
+                with dst:
+                    src.backup(dst)
+                res = dst.execute("PRAGMA quick_check").fetchone()
+                if not res or res[0] != 'ok':
+                    raise RuntimeError(f"the copy fails its integrity check ({res[0] if res else 'no answer'})")
+                jobs = self._count_jobs(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        for side in (tmp + '-wal', tmp + '-shm'):
+            if os.path.exists(side): os.remove(side)
+        # Sidecars of the database being replaced belong to it, and must not
+        # be replayed against the new file.
+        for side in (dst_path + '-wal', dst_path + '-shm'):
+            try:
+                if os.path.exists(side): os.remove(side)
+            except OSError as e:
+                print(f"[!] Could not remove stale sidecar {side}: {e}")
+        os.replace(tmp, dst_path)
+        return jobs
+
     def _load_to_ram(self):
         """Load the DB into RAM at startup.
 
@@ -355,6 +410,12 @@ class DatabaseHandler:
         sync only runs every 60s). Blindly copying disk->ram would roll back up
         to a minute of completed jobs and earnings. So: if the surviving RAM
         file is newer, recover it to disk first instead of overwriting it.
+
+        The same care in the other direction: a surviving, healthy RAM copy is
+        never replaced by a disk copy that is missing, empty, damaged or holds
+        far fewer jobs. (A disk file that is merely newer still wins: that is
+        how a restored backup is loaded. To load a disk copy the manager
+        refuses here, delete the RAM copy in /dev/shm first.)
         """
         with db_lock:
             # Ensure disk file exists to copy
@@ -365,32 +426,55 @@ class DatabaseHandler:
             # main file — after an unclean shutdown the RAM .db's mtime can look
             # stale while its -wal holds minutes of newer work. Consider both.
             ram_wal = self.ram_path + '-wal'
+            ram_exists = os.path.exists(self.ram_path)
             ram_mtime = 0.0
-            if os.path.exists(self.ram_path):
+            if ram_exists:
                 ram_mtime = os.path.getmtime(self.ram_path)
                 if os.path.exists(ram_wal):
                     ram_mtime = max(ram_mtime, os.path.getmtime(ram_wal))
+            ram_jobs, ram_healthy = self._inspect(self.ram_path) if ram_exists else (None, True)
+            disk_jobs, disk_healthy = self._inspect(self.disk_path)
+            ram_usable = ram_exists and ram_healthy and ram_jobs is not None
 
-            ram_is_newer = ram_mtime > os.path.getmtime(self.disk_path) + 1
-            if ram_is_newer:
-                problem = self._copy_problem(self.ram_path, self.disk_path)
+            keep_ram = None        # why the surviving RAM copy is the one to use
+            if ram_usable and DB_SHRINK_GUARD:
+                if disk_jobs is None:
+                    keep_ram = "the disk copy is missing or has no jobs table"
+                elif not disk_healthy:
+                    keep_ram = "the disk copy is damaged"
+                elif self._shrink_problem(disk_jobs, ram_jobs):
+                    keep_ram = f"the disk copy holds {disk_jobs} jobs, the RAM copy {ram_jobs}"
+            if keep_ram is None and ram_exists and ram_mtime > os.path.getmtime(self.disk_path):
+                problem = None
+                if not ram_healthy:
+                    problem = "it is damaged"
+                elif DB_SHRINK_GUARD:
+                    problem = self._shrink_problem(ram_jobs, disk_jobs)
                 if problem:
                     # Newer, but wiped: recovering it would destroy the disk
                     # copy. Keep it aside for inspection and load from disk.
                     print(f"[!!!] DB Mode: surviving RAM copy is newer than disk but looks wiped — {problem}. "
                           "Ignoring it and loading the disk copy.")
                     self._set_aside(self.ram_path)
-                    ram_is_newer = False
-            if ram_is_newer:
-                print("[!] DB Mode: surviving RAM copy is newer than disk — recovering it to disk.")
+                else:
+                    keep_ram = "it is newer than the disk copy"
+
+            if keep_ram:
+                print(f"[!] DB Mode: keeping the surviving RAM copy ({keep_ram}) and writing it to disk.")
                 try:
-                    # Opening the RAM DB replays its -wal, so the backup below
-                    # captures those newest commits too.
-                    src = sqlite3.connect(self.ram_path)
-                    dst = sqlite3.connect(self.disk_path)
-                    with dst:
-                        src.backup(dst)
-                    dst.close(); src.close()
+                    if disk_jobs is None or not disk_healthy:
+                        # Nothing usable to write into: replace the file.
+                        self._copy_database(self.ram_path, self.disk_path)
+                    else:
+                        # Opening the RAM DB replays its -wal, so the backup below
+                        # captures those newest commits too.
+                        src = self._open_readonly(self.ram_path)
+                        dst = sqlite3.connect(self.disk_path)
+                        try:
+                            with dst:
+                                src.backup(dst)
+                        finally:
+                            dst.close(); src.close()
                 except Exception as e:
                     print(f"[!] RAM->disk recovery failed ({e}); keeping RAM copy as-is.")
                 # RAM copy is already the freshest; leave it in place.
@@ -400,15 +484,24 @@ class DatabaseHandler:
                     pass
                 return
 
-            # Copy to RAM. Any stale WAL sidecars from a previous run MUST go
-            # first: SQLite would replay old -wal frames against the replaced
-            # database file — a documented corruption vector.
-            for _side in (ram_wal, self.ram_path + '-shm'):
-                try:
-                    if os.path.exists(_side): os.remove(_side)
-                except OSError as e:
-                    print(f"[!] Could not remove stale sidecar {_side}: {e}")
-            shutil.copy2(self.disk_path, self.ram_path)
+            # Disk -> RAM.
+            try:
+                self._copy_database(self.disk_path, self.ram_path)
+            except Exception as e:
+                if ram_usable:
+                    print(f"[!!!] DB Mode: the disk copy could not be loaded ({e}); "
+                          "keeping the surviving RAM copy instead.")
+                else:
+                    # Last resort, as before: the manager then starts and says
+                    # loudly what is wrong, instead of not starting at all.
+                    print(f"[!!!] DB Mode: the disk copy could not be read as a database ({e}). "
+                          f"Copying it as it is; restore a backup from {DB_BACKUP_DIR}/ if requests fail.")
+                    for _side in (ram_wal, self.ram_path + '-shm'):
+                        try:
+                            if os.path.exists(_side): os.remove(_side)
+                        except OSError:
+                            pass
+                    shutil.copy2(self.disk_path, self.ram_path)
 
             # Set permissions
             try:
@@ -716,12 +809,18 @@ def backup_database():
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         dest_path = os.path.join(DB_BACKUP_DIR, f"{base}.{stamp}.bak")
         tmp_path = dest_path + ".tmp"
-        src = sqlite3.connect(db_handler.active_db_path)
+        # Read-only (this must never create the live file), and one read
+        # transaction around both the count and the copy: counted separately,
+        # a job added or removed in between failed the check of a good backup.
+        src = DatabaseHandler._open_readonly(db_handler.active_db_path)
+        src.isolation_level = None
         dst = sqlite3.connect(tmp_path)
         try:
+            src.execute("BEGIN")
             live_jobs = DatabaseHandler._count_jobs(src)
             with dst:
                 src.backup(dst)
+            src.execute("COMMIT")
         finally:
             dst.close(); src.close()
         # Check the copy before it counts as a backup (and before anything
@@ -967,9 +1066,9 @@ def _auto_update_loop():
             # on-disk HEAD against the commit we actually started from.
             if _STARTUP_GIT_HEAD:
                 cur = (_git('rev-parse', 'HEAD').stdout or '').strip()
-                if cur and cur != _STARTUP_GIT_HEAD:
-                    if cur in refused:
-                        continue
+                # (A version already refused falls through to the fetch below:
+                # the fix for it arrives from origin.)
+                if cur and cur != _STARTUP_GIT_HEAD and cur not in refused:
                     why = _check_new_code()
                     if why:
                         refused.add(cur)
@@ -996,7 +1095,10 @@ def _auto_update_loop():
             last_fetch = time.monotonic()
 
             if _git('fetch', 'origin', branch).returncode != 0:
-                continue  # network/remote hiccup — try again next cycle
+                # Network/remote hiccup: try again in about ten minutes, not
+                # a whole interval later.
+                last_fetch = time.monotonic() - interval + 600
+                continue
             local  = _git('rev-parse', 'HEAD').stdout.strip()
             remote = _git('rev-parse', f'origin/{branch}').stdout.strip()
             if not local or not remote or local == remote:
@@ -1014,9 +1116,18 @@ def _auto_update_loop():
                 log_event("ERROR", f"Auto-update refused: version {remote[:7]} from origin/{branch} fails its "
                                    f"start-up check and was not installed: {why}")
                 continue
-            pull = _git('pull', '--ff-only', 'origin', branch)
+            # Exactly the commit that was just tested (a pull would fetch again
+            # and could bring in a newer, untested one).
+            pull = _git('merge', '--ff-only', remote)
             if pull.returncode != 0:
-                log_event("ERROR", f"Auto-update pull failed: {(pull.stderr or '')[-300:]}")
+                refused.add(remote)      # diverged history: say it once, not every interval
+                log_event("ERROR", f"Auto-update could not fast-forward to {remote[:7]}: "
+                                   f"{(pull.stderr or pull.stdout or '')[-300:]}")
+                continue
+            if _git('rev-parse', 'HEAD').stdout.strip() == local:
+                # Nothing moved: this clone has commits origin does not have.
+                # Restarting for that would repeat every interval for ever.
+                refused.add(remote)
                 continue
             log_event("WARN", f"Auto-update: {local[:7]} -> {remote[:7]} from origin/{branch}.")
             # Best-effort dependency refresh, mirroring update.sh
@@ -1115,6 +1226,7 @@ def _record_earning(conn, wallet, worker_id, job_id, kind, chunk_index, minutes,
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (datetime.now(), wallet, worker_id, job_id, kind, chunk_index, round(float(minutes), 3),
          1 if provisional else 0))
+    _note_machine_success(worker_id)
 
 def _void_provisional_chunk_credit(conn, job_id):
     """Cancel chunk credit that never became part of a finished file.
@@ -1308,7 +1420,8 @@ def add_security_headers(response):
 @app.before_request
 def csrf_protect():
     if request.method == "POST" and request.path.startswith(
-            ('/api/admin_action', '/api/payouts/approve', '/api/payouts/unapprove')):
+            ('/api/admin_action', '/api/payouts/approve', '/api/payouts/unapprove',
+             '/api/update_config')):
         origin = request.headers.get('Origin')
         referer = request.headers.get('Referer')
         target = origin or referer or ""
@@ -1321,7 +1434,11 @@ def csrf_protect():
              return jsonify({"status": "error", "message": "CSRF Blocked: Origin Mismatch"}), 403
 
 def check_auth(u, p):
-    return u == ADMIN_USER and p == ADMIN_PASS
+    # Constant-time, like the worker and payout tokens.
+    def _same(a, b):
+        return secrets.compare_digest(str(a or '').encode('utf-8', 'replace'),
+                                      str(b or '').encode('utf-8', 'replace'))
+    return _same(u, ADMIN_USER) & _same(p, ADMIN_PASS)
 
 def authenticate():
     return Response(
@@ -1350,7 +1467,10 @@ def requires_worker_auth(f):
             if REQUIRE_WORKER_TOKEN:
                 return jsonify({"status": "error", "message": "Worker token required"}), 401
             return f(*args, **kwargs)
-        if not secrets.compare_digest(str(token), str(WORKER_SECRET)):
+        # As bytes: compare_digest raises on a str with non-ASCII characters,
+        # which made any such token an unauthenticated 500.
+        if not secrets.compare_digest(str(token).encode('utf-8', 'replace'),
+                                      str(WORKER_SECRET).encode('utf-8', 'replace')):
             return jsonify({"status": "error", "message": "Unauthorized Worker"}), 401
         return f(*args, **kwargs)
     return decorated
@@ -1408,6 +1528,13 @@ def verify_upload(filepath, source_has_audio=None):
                 audio_count += 1
 
         if not video_count: return False, "No Video Stream", 0.0
+        # A file ffprobe can open but that holds no video frames (a bare MP4
+        # header) has no readable duration, which used to skip the length
+        # check below and let it through as a finished encode.
+        # (Counted always, not only when the duration is missing: such a
+        # header can still claim a duration.)
+        if _video_packet_count(filepath) == 0:
+            return False, "Empty video (no frames)", 0.0
         # A second video stream is never a valid target layout, and is the
         # signature of an encode that mapped the video track twice instead of
         # video+audio (a worker whose probe found no audio index). Those files
@@ -1486,6 +1613,51 @@ def _parse_rate(rate_str):
     except (ValueError, ZeroDivisionError):
         return 0.0
 
+def _duration_without_subtitle_overrun(data, fmt_dur):
+    """The length of the film itself when a subtitle line outlasts it.
+
+    A container's duration is the end of its last packet, subtitles included.
+    One subtitle line with an absurd end time (in "Love Ranch" it ends 17
+    minutes after the film does) therefore stretches the duration: the job is
+    planned with chunks that do not exist, and a complete encode is rejected
+    as truncated. When the container claims more than its longest video or
+    audio stream, that stream's length is the real one. Stream lengths come
+    from the stream itself or, in Matroska, from its DURATION tag; when
+    neither is there, the container's figure is kept."""
+    try:
+        streams = data.get('streams', [])
+        if not any(s.get('codec_type') == 'subtitle' for s in streams):
+            return fmt_dur
+        best = 0.0
+        for s in streams:
+            if s.get('codec_type') not in ('video', 'audio'):
+                continue
+            if (s.get('disposition') or {}).get('attached_pic'):
+                continue
+            val = 0.0
+            try:
+                val = float(s.get('duration') or 0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if val <= 0:
+                tag = ''
+                for k, v in (s.get('tags') or {}).items():
+                    if k.upper().startswith('DURATION'):
+                        tag = str(v)
+                        break
+                parts = tag.split(':')
+                if len(parts) == 3:
+                    try:
+                        val = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+                    except ValueError:
+                        val = 0.0
+            best = max(best, val)
+        if best > 0 and fmt_dur > best + max(5.0, 0.01 * best):
+            return best
+    except Exception:
+        pass
+    return fmt_dur
+
 def _probe_media(src, timeout=60):
     """ffprobe a local path or URL. Returns a dict with duration/stream layout,
     or None on failure."""
@@ -1505,6 +1677,7 @@ def _probe_media(src, timeout=60):
         dur = float(data.get('format', {}).get('duration') or 0)
         if dur <= 0:
             return None
+        dur = _duration_without_subtitle_overrun(data, dur)
         try:
             format_start = float(data.get('format', {}).get('start_time') or 0)
         except (TypeError, ValueError):
@@ -1655,7 +1828,7 @@ def _pending_chunks_exist(folder_filter):
 
 def _resolve_folder_filter(series_id):
     """Map a numeric series_id to its folder prefix, or None."""
-    if not series_id or not str(series_id).isdigit():
+    if not _is_int_text(series_id):
         return None
     for s in get_series_list()[0]:
         if s['id'] == int(series_id):
@@ -1736,20 +1909,30 @@ def _restore_completed_chunks(c, job_id, ranges, has_track, now):
             restored += c.rowcount
     return restored
 
-def _requeue_job_whole(conn, job_id, reason, penalize=True, disable_chunking=True):
+def _requeue_job_whole(conn, job_id, reason, penalize=True, disable_chunking=True, only_if_assembling=False):
     """Chunking gave up on this job: drop chunk state and put it back in the queue.
 
     penalize:        count this as a failure (encode/verify problems). Off for
                      no-fault paths like 'no workers were online'.
     disable_chunking: set chunkable=0 so the job is encoded whole next time.
-                     Off when chunking itself wasn't at fault."""
+                     Off when chunking itself wasn't at fault.
+    only_if_assembling: for the assembly's own failure paths. Assembly runs for
+                     a long time without the lock; if the job was meanwhile
+                     completed (by another assembly of it), reset or re-claimed
+                     whole, it is no longer the assembly's to requeue."""
     c = conn.cursor()
-    c.execute("SELECT COALESCE(fail_count, 0) FROM jobs WHERE id=?", (job_id,))
+    c.execute("SELECT COALESCE(fail_count, 0), status, COALESCE(chunked, 0) FROM jobs WHERE id=?", (job_id,))
     row = c.fetchone()
     if row is None:
         return
+    if only_if_assembling and not (row[1] == 'processing' and row[2] == 1):
+        return
     new_fc = row[0] + (1 if penalize else 0)
     new_status = 'permanently_failed' if new_fc >= 5 else 'queued'
+    if new_status == 'permanently_failed':
+        # The chunk uploads are thrown away below, so their credit can never
+        # become part of a finished file.
+        _void_provisional_chunk_credit(conn, job_id)
     c.execute("DELETE FROM chunks WHERE job_id=?", (job_id,))
     c.execute("UPDATE jobs SET status=?, chunked=0, chunkable=?, progress=0, worker_id=NULL, "
               "started_at=NULL, fail_count=?, last_updated=? WHERE id=?",
@@ -1828,14 +2011,21 @@ def _note_source_failure():
     """Record a source-read failure; open the breaker once they cluster."""
     global _source_outage_until
     now = time.time()
+    opened = 0
     with _source_lock:
         _source_fail_times.append(now)
         recent = [t for t in _source_fail_times if now - t <= SOURCE_OUTAGE_WINDOW_SEC]
         if len(recent) >= SOURCE_OUTAGE_THRESHOLD and now >= _source_outage_until:
             _source_outage_until = now + SOURCE_OUTAGE_COOLDOWN_SEC
-            log_event("ERROR", f"Source appears to be DOWN ({len(recent)} read failures in "
-                               f"{SOURCE_OUTAGE_WINDOW_SEC}s). Pausing job hand-out for "
-                               f"{SOURCE_OUTAGE_COOLDOWN_SEC}s; jobs are NOT being penalised.")
+            opened = len(recent)
+    # Logged only after _source_lock is released: log_event takes db_lock, and
+    # a chunk failure report used to arrive here already holding db_lock. With
+    # the two locks taken in opposite orders, two failure reports during a
+    # source outage could stop every request for good.
+    if opened:
+        log_event("ERROR", f"Source appears to be DOWN ({opened} read failures in "
+                           f"{SOURCE_OUTAGE_WINDOW_SEC}s). Pausing job hand-out for "
+                           f"{SOURCE_OUTAGE_COOLDOWN_SEC}s; jobs are NOT being penalised.")
 
 def _note_source_ok():
     """Something was read successfully — the source is back."""
@@ -1898,6 +2088,131 @@ def _note_worker_job_source_failure(worker_id, job_id):
                           f"not giving it to that machine for {WORKER_JOB_EXCLUDE_SEC // 3600} h "
                           "so another worker can take it.", job_id)
 
+# One machine must not be able to fail a job to death by itself. On
+# 2026-11-21 a single browser worker failed 14 jobs five times each in one
+# evening and every one of them ended up permanently_failed, although any
+# other worker could have encoded them. Two rules, both about failures that
+# COUNT against a job (source-read failures and worker aborts never do):
+#   1. a machine that fails the same job twice is not given that job again
+#      for a week, so reaching the 5 failures that end a job takes at least
+#      three different machines;
+#   2. a machine that fails four different jobs in a row with no accepted
+#      upload in between gets no work for an hour (doubling up to 12 h),
+#      because by then the problem is the machine, not the jobs.
+# Kept in a small file so a manager restart does not forget it.
+WORKER_JOB_FAIL_EXCLUDE_AFTER = 2
+WORKER_JOB_FAIL_EXCLUDE_SEC = 7 * 86400
+MACHINE_SICK_AFTER_JOBS = 4
+MACHINE_SICK_BASE_SEC = 3600
+MACHINE_SICK_MAX_SEC = 12 * 3600
+_WJ_COUNTED = {}                       # (machine, job_id) -> [counted failure times]
+_MACHINE_HEALTH = {}                   # machine -> {"jobs": [...], "level": n, "until": t}
+_WJ_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'worker_exclusions.json')
+
+def _save_wj_state():
+    """Write the exclusions and machine pauses to disk (best effort)."""
+    now = time.time()
+    try:
+        with _WJ_LOCK:
+            state = {
+                "excluded": [[m, j, t] for (m, j), t in _WJ_EXCLUDED.items() if t > now],
+                "machines": {m: {"level": h.get("level", 0), "until": h.get("until", 0)}
+                             for m, h in _MACHINE_HEALTH.items() if h.get("until", 0) > now},
+            }
+        tmp = _WJ_STATE_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(state, f)
+        os.replace(tmp, _WJ_STATE_FILE)
+    except Exception:
+        pass
+
+def _load_wj_state():
+    now = time.time()
+    try:
+        with open(_WJ_STATE_FILE) as f:
+            state = json.load(f)
+        with _WJ_LOCK:
+            for m, j, t in state.get("excluded", []):
+                if isinstance(t, (int, float)) and t > now:
+                    _WJ_EXCLUDED[(str(m), str(j))] = float(t)
+            for m, h in (state.get("machines") or {}).items():
+                if float(h.get("until", 0)) > now:
+                    _MACHINE_HEALTH[str(m)] = {"jobs": [], "level": int(h.get("level", 0)),
+                                               "until": float(h["until"])}
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"[!] Could not read {os.path.basename(_WJ_STATE_FILE)}: {e}")
+
+_load_wj_state()
+
+def _note_worker_job_failure(worker_id, job_id):
+    """A failure that counted against job_id was reported by worker_id."""
+    if not worker_id or not job_id:
+        return
+    machine = _machine_of(worker_id)
+    key = (machine, job_id)
+    now = time.time()
+    excluded = paused = 0
+    with _WJ_LOCK:
+        times = [t for t in _WJ_COUNTED.get(key, []) if now - t < WORKER_JOB_FAIL_EXCLUDE_SEC] + [now]
+        _WJ_COUNTED[key] = times
+        if len(times) >= WORKER_JOB_FAIL_EXCLUDE_AFTER:
+            _WJ_COUNTED.pop(key, None)
+            if _WJ_EXCLUDED.get(key, 0) < now + WORKER_JOB_FAIL_EXCLUDE_SEC - 60:
+                excluded = len(times)
+            _WJ_EXCLUDED[key] = now + WORKER_JOB_FAIL_EXCLUDE_SEC
+        for d in (_WJ_COUNTED, _WJ_EXCLUDED):      # bound memory
+            if len(d) > 5000:
+                for k in sorted(d, key=lambda k: d[k][-1] if isinstance(d[k], list) else d[k])[:1000]:
+                    d.pop(k, None)
+        h = _MACHINE_HEALTH.setdefault(machine, {"jobs": [], "level": 0, "until": 0})
+        if job_id not in h["jobs"]:
+            h["jobs"].append(job_id)
+        if len(h["jobs"]) >= MACHINE_SICK_AFTER_JOBS and h["until"] <= now:
+            h["level"] = min(h.get("level", 0) + 1, 8)
+            paused = min(MACHINE_SICK_BASE_SEC * 2 ** (h["level"] - 1), MACHINE_SICK_MAX_SEC)
+            h["until"] = now + paused
+            h["jobs"] = []
+        if len(_MACHINE_HEALTH) > 2000:
+            for m in sorted(_MACHINE_HEALTH, key=lambda m: _MACHINE_HEALTH[m].get("until", 0))[:500]:
+                _MACHINE_HEALTH.pop(m, None)
+    if excluded or paused:
+        _save_wj_state()
+    if excluded:
+        log_event("WARN", f"{machine} failed this job {excluded} times; not giving it to that machine "
+                          f"for {WORKER_JOB_FAIL_EXCLUDE_SEC // 86400} days so other workers decide whether "
+                          "the job or the machine is the problem.", job_id)
+    if paused:
+        log_event("WARN", f"{machine} failed {MACHINE_SICK_AFTER_JOBS} different jobs in a row with nothing "
+                          f"accepted in between; giving it no work for {paused // 60} minutes.")
+
+def _note_machine_success(worker_id):
+    """An upload from this machine was accepted: it is healthy."""
+    if not worker_id:
+        return
+    with _WJ_LOCK:
+        h = _MACHINE_HEALTH.get(_machine_of(worker_id))
+        if h and h.get("until", 0) <= time.time():
+            _MACHINE_HEALTH.pop(_machine_of(worker_id), None)
+
+def _clear_job_exclusions(job_id=None):
+    """An admin retried job_id (None: every failed job): every machine may
+    take it again."""
+    with _WJ_LOCK:
+        for d in (_WJ_EXCLUDED, _WJ_COUNTED, _WJ_FAILS):
+            for k in [k for k in d if job_id is None or k[1] == job_id]:
+                d.pop(k, None)
+    _save_wj_state()
+
+def _machine_paused_for(worker_id):
+    """Seconds this worker's machine still gets no work (0 = not paused)."""
+    if not worker_id:
+        return 0
+    with _WJ_LOCK:
+        h = _MACHINE_HEALTH.get(_machine_of(worker_id))
+        return max(0, int(h["until"] - time.time())) if h else 0
+
 # Queued LOCAL jobs whose file is not on disk (e.g. a folder taken down for a
 # while). Handing them out only produced 404 loops on workers and pushed the
 # jobs to permanently_failed; they are skipped instead and offered again once
@@ -1941,6 +2256,7 @@ def _jobs_excluded_for(worker_id, limit=300):
 
 def _register_chunk_failure(job_id, kind, chunk_index, worker_id, reason):
     """A worker reported a chunk failure (or its upload failed verification)."""
+    source_failure = False
     with db_lock:
         conn = db_handler.get_connection()
         try:
@@ -1964,23 +2280,29 @@ def _register_chunk_failure(job_id, kind, chunk_index, worker_id, reason):
                           "last_updated=? WHERE job_id=? AND kind=? AND chunk_index=?",
                           (datetime.now(), job_id, kind, chunk_index))
                 conn.commit()
-                if not _is_local_source_failure(reason):
-                    _note_source_failure()
-                _note_worker_job_source_failure(worker_id, job_id)
-                log_event("WARN", f"Chunk {kind}#{chunk_index} returned unpenalised "
-                                  f"(source unreadable): {reason}", job_id)
-                return
-            new_fc = row[0] + 1
-            if new_fc >= CHUNK_MAX_FAILS:
-                _requeue_job_whole(conn, job_id, f"chunk {kind}#{chunk_index} failed {new_fc}x: {reason}")
+                source_failure = True
             else:
-                c.execute("UPDATE chunks SET status='pending', worker_id=NULL, progress=0, "
-                          "fail_count=?, last_updated=? WHERE job_id=? AND kind=? AND chunk_index=?",
-                          (new_fc, datetime.now(), job_id, kind, chunk_index))
-            conn.commit()
+                new_fc = row[0] + 1
+                if new_fc >= CHUNK_MAX_FAILS:
+                    _requeue_job_whole(conn, job_id, f"chunk {kind}#{chunk_index} failed {new_fc}x: {reason}")
+                else:
+                    c.execute("UPDATE chunks SET status='pending', worker_id=NULL, progress=0, "
+                              "fail_count=?, last_updated=? WHERE job_id=? AND kind=? AND chunk_index=?",
+                              (new_fc, datetime.now(), job_id, kind, chunk_index))
+                conn.commit()
         finally:
             conn.close()
+    # Everything below takes other locks, so it runs after db_lock is released
+    # (see _note_source_failure).
+    if source_failure:
+        if not _is_local_source_failure(reason):
+            _note_source_failure()
+        _note_worker_job_source_failure(worker_id, job_id)
+        log_event("WARN", f"Chunk {kind}#{chunk_index} returned unpenalised "
+                          f"(source unreadable): {reason}", job_id)
+        return
     log_event("WARN", f"Chunk {kind}#{chunk_index} failed on {worker_id}: {reason}", job_id)
+    _note_worker_job_failure(worker_id, job_id)
 
 # A source that could not be probed this time is not a property of the file.
 # The probe runs over HTTP with a 20s budget (it sits inside a /get_chunk
@@ -2018,7 +2340,7 @@ def _wholefile_share_available(folder_filter, max_size_mb):
                     return False
                 q = ["status='queued'", "COALESCE(chunkable,1)=0", "COALESCE(fail_count,0) < 5"]
                 params = []
-                if max_size_mb and str(max_size_mb).isdigit():
+                if _is_int_text(max_size_mb):
                     q.append("file_size <= ?"); params.append(int(max_size_mb) * 1024 * 1024)
                 if folder_filter:
                     q.append("id LIKE ?"); params.append(f"{folder_filter}%")
@@ -2042,7 +2364,7 @@ def _claim_job_for_split(folder_filter, max_size_mb, worker_id=None):
             if _excl:
                 query_parts.append(f"id NOT IN ({','.join('?' * len(_excl))})")
                 params.extend(_excl)
-            if max_size_mb and str(max_size_mb).isdigit():
+            if _is_int_text(max_size_mb):
                 query_parts.append("file_size > 0 AND file_size <= ?")
                 params.append(int(max_size_mb) * 1024 * 1024)
             if folder_filter:
@@ -2263,7 +2585,7 @@ def _assign_pending_chunk(worker_id, folder_filter, max_size_mb, video_only=Fals
             if _excl:
                 query_parts.append(f"j.id NOT IN ({','.join('?' * len(_excl))})")
                 params.extend(_excl)
-            if max_size_mb and str(max_size_mb).isdigit():
+            if _is_int_text(max_size_mb):
                 # Estimate the bytes this chunk will stream (audio reads the whole file)
                 query_parts.append("COALESCE(j.file_size, 0) > 0")
                 query_parts.append("(CASE WHEN c.kind='audio' THEN j.file_size "
@@ -2358,6 +2680,53 @@ def _assign_pending_chunk(worker_id, folder_filter, max_size_mb, video_only=Fals
         finally:
             conn.close()
 
+def _video_stream_duration(filepath):
+    """Length in seconds of a file's video track (not of the whole file), or
+    None when it cannot be read."""
+    try:
+        res = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                              '-show_entries', 'packet=pts_time,duration_time', '-of', 'csv=p=0', filepath],
+                             capture_output=True, text=True, timeout=300)
+        last = 0.0
+        for line in (res.stdout or '').splitlines():
+            parts = line.strip().strip(',').split(',')
+            try:
+                end = float(parts[0]) + (float(parts[1]) if len(parts) > 1 and parts[1] not in ('', 'N/A') else 0.0)
+            except (ValueError, IndexError):
+                continue
+            if end > last:
+                last = end
+        return last or None
+    except Exception:
+        return None
+
+def _json_body():
+    """The request's JSON object, or {} for anything else (no body, or a JSON
+    list/number/string, on which .get() would raise and answer 500)."""
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+def _is_int_text(value):
+    """True for plain ASCII digits only. str.isdigit() alone also accepts
+    characters such as a superscript two, which int() then rejects."""
+    value = str(value or '')
+    return value.isascii() and value.isdigit()
+
+def _video_packet_count(filepath):
+    """Number of video packets in a file; None when ffprobe itself failed
+    (so "could not tell" is never mistaken for "empty")."""
+    try:
+        res = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-count_packets',
+                              '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', filepath],
+                             capture_output=True, text=True, timeout=300)
+        if res.returncode != 0:
+            return None
+        out = (res.stdout or '').strip().split('\n')[0].strip().strip(',')
+        # ffprobe ran: "N/A" (or nothing) is its way of saying it read none.
+        return int(out) if out.isdigit() else 0
+    except Exception:
+        return None
+
 def _probe_duration_robust(filepath, probe_data=None):
     """Duration of a media file in seconds, or None when it CANNOT be read.
     None and 0.0 must stay distinguishable. Chunk/whole-file output is written
@@ -2416,6 +2785,8 @@ def _verify_chunk(filepath, kind, expected_dur, is_last):
             if int(video[0].get('height', 0)) != 480:
                 return False, "Invalid Height"
             tolerance = max(10.0, expected_dur * 0.10) if is_last else max(2.0, expected_dur * 0.05)
+            if _video_packet_count(filepath) == 0:
+                return False, "Empty video chunk (no frames)"
             if dur is None:
                 log_event("WARN", f"Could not read the duration of an uploaded {kind} chunk; "
                                   "accepting it on the codec/resolution checks alone.")
@@ -3036,8 +3407,20 @@ def _assemble_job(job_id):
                 _vm_meta, jrow['source_duration_sec'], audio_chunk['uploaded_path'])
 
         cdir = _chunk_dir(job_id)
-        list_path = os.path.join(cdir, "concat_list.txt")
-        out_tmp = os.path.join(cdir, "assembled.mp4")
+        # Names of this attempt only. After a reload, the new manager process
+        # starts assembling a finished job while the old process may still be
+        # at it; with shared names both wrote the same assembled.mp4, and the
+        # result passed every check while its video was damaged.
+        _attempt = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        list_path = os.path.join(cdir, f"concat_list.{_attempt}.txt")
+        out_tmp = os.path.join(cdir, f"assembled.{_attempt}.mp4")
+        try:
+            for _old in os.listdir(cdir):         # left by attempts that were killed
+                if _old.startswith(("assembled.", "concat_list.")) and \
+                        time.time() - os.path.getmtime(os.path.join(cdir, _old)) > 2 * 3600:
+                    os.remove(os.path.join(cdir, _old))
+        except OSError:
+            pass
         with open(list_path, 'w', encoding='utf-8') as f:
             for r in video_chunks:
                 # Paths are manager-generated (safe charset), so no quote escaping needed
@@ -3092,13 +3475,26 @@ def _assemble_job(job_id):
         final_probe = _probe_media(out_tmp)
         if src_dur and final_probe and abs(final_probe['duration'] - src_dur) > 2.0:
             warn = f"CHUNK ASSEMBLY DRIFT ({final_probe['duration']:.1f}s vs source {src_dur:.1f}s)"
+        # The file's duration is that of its longest track, normally the audio,
+        # which is encoded in one piece. A video chunk that came out short
+        # (each may be off by a few seconds and still pass its own check)
+        # shows only in the video track: everything after it plays early.
+        _vdur = _video_stream_duration(out_tmp)
+        if src_dur and _vdur and src_dur - _vdur > 2.0:
+            _vw = f"VIDEO SHORTER THAN SOURCE ({_vdur:.1f}s vs {src_dur:.1f}s): picture and sound may drift"
+            warn = f"{warn} | {_vw}" if warn else _vw
 
         new_filename = os.path.splitext(job_id)[0] + ".mp4"
         save_path = os.path.abspath(os.path.join(COMPLETED_DIRECTORY, new_filename))
         if not save_path.startswith(os.path.abspath(COMPLETED_DIRECTORY) + os.sep):
             raise RuntimeError("path traversal blocked")
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        shutil.move(out_tmp, save_path)
+        # Next to its final place first, under a name of its own: the final
+        # name is only touched once the job is known to still be ours. (It used
+        # to be overwritten first and deleted when the job had been taken,
+        # which could remove a finished file that someone else had put there.)
+        part_path = f"{save_path}.{_attempt}.part"
+        shutil.move(out_tmp, part_path)
 
         workers = sorted({r['worker_id'] for r in rows if r['worker_id'] and r['worker_id'] != '(from chunks)'})
         with db_lock:
@@ -3116,9 +3512,10 @@ def _assemble_job(job_id):
                     conn.commit()
                     log_event("WARN", "Assembled file discarded: job was reset/taken during assembly.", job_id)
                     try:
-                        if os.path.exists(save_path): os.remove(save_path)
+                        if os.path.exists(part_path): os.remove(part_path)
                     except Exception: pass
                     return
+                os.replace(part_path, save_path)
                 if warn:
                     conn.execute("UPDATE jobs SET warnings = COALESCE(warnings || ' | ', '') || ? WHERE id=?",
                                  (warn, job_id))
@@ -3127,7 +3524,17 @@ def _assemble_job(job_id):
                 # table holding only active work.
                 conn.execute("DELETE FROM chunks WHERE job_id=?", (job_id,))
                 # The chunks made it into a finished file: their credit is
-                # now final and payable.
+                # now final and payable. One credit per chunk: when a chunk was
+                # uploaded twice (its first upload was discarded and someone
+                # encoded it again), only the upload that is in the file (the
+                # latest) is paid, and the earlier one is voided.
+                conn.execute(
+                    "UPDATE earnings SET minutes=0, kind='video_chunk_void', provisional=0, "
+                    "paid=1, paid_txid='VOID', paid_at=? "
+                    "WHERE job_id=? AND COALESCE(provisional,0)=1 AND paid=0 AND id NOT IN ("
+                    "  SELECT MAX(id) FROM earnings WHERE job_id=? AND COALESCE(provisional,0)=1 AND paid=0 "
+                    "  GROUP BY chunk_index)",
+                    (datetime.now(), job_id, job_id))
                 conn.execute("UPDATE earnings SET provisional=0 WHERE job_id=? AND provisional=1", (job_id,))
                 conn.commit()
             finally:
@@ -3155,7 +3562,7 @@ def _assemble_job(job_id):
             with db_lock:
                 conn = db_handler.get_connection()
                 try:
-                    _requeue_job_whole(conn, job_id, f"assembly interrupted {n}x")
+                    _requeue_job_whole(conn, job_id, f"assembly interrupted {n}x", only_if_assembling=True)
                     conn.commit()
                 finally:
                     conn.close()
@@ -3171,7 +3578,7 @@ def _assemble_job(job_id):
         with db_lock:
             conn = db_handler.get_connection()
             try:
-                _requeue_job_whole(conn, job_id, f"assembly failed: {e}")
+                _requeue_job_whole(conn, job_id, f"assembly failed: {e}", only_if_assembling=True)
                 conn.commit()
             finally:
                 conn.close()
@@ -3296,8 +3703,13 @@ def scan_remote_http(url, prefix="", depth=0, known_ids=None):
                 size = 0
                 try:
                     h = requests.head(full_url, headers=headers, timeout=15)
-                    size = int(h.headers.get('content-length', 0))
-                except: pass
+                    # An error page (429/503 from the host under the scan's
+                    # burst) has a length too: a few hundred bytes, which
+                    # would make a multi-GB film look small enough for a
+                    # size-limited browser worker.
+                    if h.status_code == 200:
+                        size = int(h.headers.get('content-length', 0))
+                except Exception: pass
 
                 # Yield the found file immediately
                 yield (clean_id, clean_name, size)
@@ -3891,20 +4303,29 @@ def install_script():
     u = sanitize_input(request.args.get('username')) or 'Anonymous'
     w = sanitize_input(request.args.get('workername')) or 'LinuxNode'
     s_id = request.args.get('series_id', '')
-    if s_id and not s_id.isdigit(): s_id = ''
+    if s_id and not _is_int_text(s_id): s_id = ''
     j = _jobs_arg(request.args.get('jobs'))
     wallet = sanitize_wallet(request.args.get('wallet'))
     wallet_arg = f' --wallet "{wallet}"' if wallet else ''
     series_arg = f' --series-id "{s_id}"' if s_id else ''
+    # Single-quoted for bash: inside double quotes a "$", a backtick or a
+    # backslash in the token would be expanded and the worker would get a
+    # different token than the one the manager checks.
+    import shlex
+    secret_q = shlex.quote(WORKER_SECRET)
     script = f"""#!/bin/bash
 # Fractum worker bootstrap (served by the manager).
 # Root is only used to install packages. The worker itself runs as the user
 # who typed the command, in ~/FractumWorker, so re-running this line later
 # finds the same folder (saved name, partial encodes) and nothing it writes
-# is owned by root. Set FRACTUM_DIR to use a different folder.
+# is owned by root. For a different folder set FRACTUM_DIR on the bash side
+# of the pipe:  curl ... | FRACTUM_DIR=/path bash   (or: | sudo FRACTUM_DIR=/path bash)
 SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 if [ -x "$(command -v apt-get)" ]; then $SUDO apt-get update -qq && $SUDO apt-get install -y ffmpeg python3 python3-requests python3-venv curl; fi
-if [ -x "$(command -v dnf)" ]; then $SUDO dnf install -y ffmpeg python3 python3-requests curl; fi
+# dnf installs all or nothing: on distributions without an ffmpeg package (RHEL
+# and its rebuilds without RPM Fusion) asking for it left Python uninstalled
+# too. The worker downloads its own FFmpeg, so the system one is only a bonus.
+if [ -x "$(command -v dnf)" ]; then $SUDO dnf install -y python3 python3-requests; $SUDO dnf install -y ffmpeg >/dev/null 2>&1 || true; fi
 
 RUN_USER="${{SUDO_USER:-$(id -un)}}"
 RUN_HOME="$(getent passwd "$RUN_USER" 2>/dev/null | cut -d: -f6)"
@@ -3925,7 +4346,7 @@ else
     exit 1
 fi
 echo "[*] Worker folder: $WORKDIR (running as $RUN_USER)"
-as_user env WORKER_SECRET="{WORKER_SECRET}" python3 worker.py --username "{u}" --workername "{w}" --jobs {j} --manager "{SERVER_URL_DISPLAY}"{series_arg}{wallet_arg}
+as_user env WORKER_SECRET={secret_q} python3 worker.py --username "{u}" --workername "{w}" --jobs {j} --manager "{SERVER_URL_DISPLAY}"{series_arg}{wallet_arg}
 """
     return Response(script, mimetype='text/x-shellscript')
 
@@ -4001,8 +4422,21 @@ Write-Host "[*] Using $("$(& $Py --version 2>&1)".Trim())" -ForegroundColor Gree
 & $Py -m pip install --disable-pip-version-check --quiet requests | Out-Null
 
 # --- 4. Download the latest worker ---
+# To a temporary name first, so a download that fails or is cut off leaves a
+# worker.py that is already here usable.
 Write-Host "[*] Downloading worker.py..."
-Invoke-WebRequest "__BASE__/dl/worker" -OutFile "worker.py" -UseBasicParsing
+try {
+    Invoke-WebRequest "__BASE__/dl/worker" -OutFile "worker.py.new" -UseBasicParsing
+    Move-Item -Force "worker.py.new" "worker.py"
+} catch {
+    Remove-Item "worker.py.new" -ErrorAction SilentlyContinue
+    if (Test-Path "worker.py") {
+        Write-Host "[!] Could not download the latest worker; starting the copy already here." -ForegroundColor Yellow
+    } else {
+        Write-Host "[!] Could not download the worker from __BASE__. Check the connection and try again." -ForegroundColor Red
+        return
+    }
+}
 
 # --- 5. Run it ---
 $env:WORKER_SECRET = '__SECRET__'
@@ -4023,7 +4457,7 @@ def install_script_windows():
     /install."""
     j = _jobs_arg(request.args.get('jobs'))
     s_id = request.args.get('series_id', '')
-    if s_id and not s_id.isdigit(): s_id = ''
+    if s_id and not _is_int_text(s_id): s_id = ''
     wallet = sanitize_wallet(request.args.get('wallet'))
     extra = f', "--series-id", "{s_id}"' if s_id else ''
     if wallet: extra += f', "--wallet", "{wallet}"'
@@ -4137,6 +4571,11 @@ def get_job():
             
         return jsonify({"status": "empty", "message": "Update Required"}), 200
 
+    _paused = _machine_paused_for(worker_id)
+    if _paused:
+        return jsonify({"status": "empty",
+                        "message": f"Paused after repeated failures ({_paused // 60 + 1} min left)"})
+
     search_phases = []
     # Only offer remote jobs to updated clients (Redundant now due to enforcement above, but kept safe)
     if REMOTE_SOURCE_URL and is_version_sufficient(worker_version, "1.9.0"): 
@@ -4149,7 +4588,7 @@ def get_job():
         # Resolve series folders BEFORE taking db_lock: get_series_list reads
         # the filesystem, and a slow/hung source mount must not stall every
         # endpoint behind the lock.
-        search_attempts = [series_id] if series_id and series_id.isdigit() else []
+        search_attempts = [series_id] if _is_int_text(series_id) else []
         search_attempts.append(None)
         folder_filters = {sid: _resolve_folder_filter(sid) for sid in search_attempts}
 
@@ -4174,7 +4613,7 @@ def get_job():
                             query_parts.append(f"id NOT IN ({','.join('?' * len(_excl))})")
                             params.extend(_excl)
                         
-                        if max_size_mb and max_size_mb.isdigit():
+                        if _is_int_text(max_size_mb):
                             # Size 0 means unknown (the scan could not read it):
                             # never hand that to a size-limited worker (a browser
                             # was given a 5 GB film this way).
@@ -4275,6 +4714,11 @@ def get_chunk():
         return jsonify({"status": "empty", "message": "Unauthorized"}), 403
     if not is_version_sufficient(worker_version, MIN_CLIENT_VERSION):
         return jsonify({"status": "empty", "message": "Update Required"}), 200
+    _paused = _machine_paused_for(worker_id)
+    if _paused:
+        # "retry" so the worker waits here instead of falling through to /get_job.
+        return jsonify({"status": "retry", "wait": min(_paused, 60),
+                        "message": f"Paused after repeated failures ({_paused // 60 + 1} min left)"})
 
     try:
         folder_filter = _resolve_folder_filter(series_id)
@@ -4597,7 +5041,7 @@ def upload_chunk():
 @requires_worker_auth
 def report_chunk():
     """Heartbeat / failure / abandon notifications for an in-flight chunk."""
-    d = request.json or {}
+    d = _json_body()
     job_id = str(d.get('job_id', '') or '').strip()
     worker_id = sanitize_input(d.get('worker_id'))
     kind = d.get('kind', 'video')
@@ -4648,6 +5092,8 @@ def upload_result():
     wallet = sanitize_wallet(request.form.get('wallet'))
     try:
         duration = int(float(request.form.get('duration', 0)))
+        if not (0 <= duration < 10 ** 7):      # also keeps it inside SQLite's integer range
+            duration = 0
     except:
         duration = 0
     
@@ -4716,6 +5162,7 @@ def upload_result():
                     conn.commit()
                 finally:
                     conn.close()
+            _note_worker_job_failure(worker_id, job_id)
             return jsonify({"status": "error", "message": reason}), 400
 
         save_path = os.path.abspath(os.path.join(COMPLETED_DIRECTORY, new_filename))
@@ -4800,11 +5247,41 @@ def receive_log():
     if 'log_file' in request.files and job_id:
         log_dir = os.path.join(os.getcwd(), "encode_logs")
         os.makedirs(log_dir, exist_ok=True)
-        
+
+        # Logs are kept for real work only. Any job id used to be accepted, so
+        # a holder of the (public) worker token could fill the disk with 50 MB
+        # files under made-up names, and attach a "cheating" warning to any
+        # job, including other workers' finished ones.
+        if is_chunk_log and not re.fullmatch(r'chunk_(video|audio)_-?\d{1,5}', job_id.split('::', 1)[1]):
+            return jsonify({"status": "error", "message": "bad chunk log name"}), 400
+        _log_owner = False
+        with read_lock():
+            conn = db_handler.get_connection()
+            try:
+                _jrow = conn.execute("SELECT worker_id FROM jobs WHERE id=?", (parent_job_id,)).fetchone()
+                if _jrow is not None and not is_chunk_log:
+                    _log_owner = bool(worker_id) and _jrow[0] == worker_id
+                elif _jrow is not None:
+                    _ck, _ci = job_id.split('::chunk_', 1)[1].rsplit('_', 1)
+                    _log_owner = bool(worker_id) and (
+                        conn.execute("SELECT 1 FROM chunks WHERE job_id=? AND kind=? AND chunk_index=? AND worker_id=?",
+                                     (parent_job_id, _ck, int(_ci), worker_id)).fetchone() is not None
+                        or conn.execute("SELECT 1 FROM earnings WHERE job_id=? AND chunk_index=? AND worker_id=? LIMIT 1",
+                                        (parent_job_id, int(_ci), worker_id)).fetchone() is not None)
+            finally:
+                conn.close()
+        if _jrow is None:
+            return jsonify({"status": "error", "message": "unknown job"}), 404
+        if _encode_logs_full(log_dir):
+            return jsonify({"status": "error", "message": "log storage is full"}), 507
+
         # Save the compressed file
-        safe_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', job_id)
-        log_path = os.path.join(log_dir, f"{safe_name}.log.gz")
-        request.files['log_file'].save(log_path)
+        log_path = os.path.join(log_dir, _encode_log_name(job_id))
+        try:
+            request.files['log_file'].save(log_path)
+        except OSError as e:
+            log_event("WARN", f"Could not save an encode log: {e}", parent_job_id)
+            return jsonify({"status": "error", "message": "could not save the log"}), 500
 
         # Re-check on disk: content_length is absent on chunked transfers, so
         # the header check above can be bypassed.
@@ -4826,10 +5303,19 @@ def receive_log():
                     log_content = f.read(MAX_LOG_TEXT).lower()
 
                     # 1. Check for GPU Encoders (Safely)
-                    mapping_block = re.search(r'stream mapping:(.*?)(?:press \[|output #)', log_content, re.DOTALL)
+                    # Plain searches in a bounded window. A lazy regex over the
+                    # whole text took minutes on a small crafted log (it is
+                    # quadratic when the end marker never comes) and froze
+                    # every other request while it ran.
+                    mapping_text = None
+                    _mi = log_content.find('stream mapping:')
+                    if _mi >= 0:
+                        _win = log_content[_mi + 15:_mi + 15 + 20000]
+                        _ends = [e for e in (_win.find('press ['), _win.find('output #')) if e >= 0]
+                        if _ends:
+                            mapping_text = _win[:min(_ends)]
 
-                    if mapping_block:
-                        mapping_text = mapping_block.group(1)
+                    if mapping_text is not None:
                         gpu_encoders = ['nvenc', 'qsv', 'amf', 'videotoolbox', 'hevc_amf']
                         for enc in gpu_encoders:
                             if enc in mapping_text:
@@ -4849,6 +5335,11 @@ def receive_log():
         except Exception as e:
             log_event("WARN", f"Could not parse log for {job_id}: {e}")
             
+        if warnings and not _log_owner:
+            # Kept as a file, but not held against a job this worker does not own.
+            log_event("WARN", f"Ignored cheat markers in a log from {worker_id}, which does not own that work.",
+                      parent_job_id)
+            warnings = []
         if warnings:
             warning_str = " | ".join(warnings)
             if is_chunk_log:
@@ -4873,7 +5364,7 @@ def receive_log():
 @app.route('/report_error', methods=['POST'])
 @requires_worker_auth
 def receive_error_report():
-    d = request.json
+    d = _json_body()
     if not d:
         return jsonify({"status": "error"}), 400
 
@@ -5224,13 +5715,41 @@ def api_source_test():
     return jsonify({"status": "ok", "job_id": job_id, "result": result})
 
 
+ENCODE_LOGS_MAX_BYTES = 5 * 1024 ** 3
+_ENCODE_LOGS_SIZE = {"t": 0.0, "bytes": 0}
+
+def _encode_log_name(job_id):
+    """File name of a job's (or chunk's) encode log. Long ids are shortened
+    with a hash: a deeply nested path made a name the filesystem refuses
+    (over 255 bytes), and that worker could never deliver its log."""
+    safe_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', job_id)
+    if len(safe_name) > 180:
+        safe_name = safe_name[:150] + '_' + hashlib.md5(job_id.encode('utf-8', 'replace')).hexdigest()[:12]
+    return f"{safe_name}.log.gz"
+
+def _encode_logs_full(log_dir):
+    """True when the log folder holds more than ENCODE_LOGS_MAX_BYTES
+    (measured at most once a minute; logs older than 30 days are pruned)."""
+    now = time.time()
+    if now - _ENCODE_LOGS_SIZE["t"] > 60:
+        total = 0
+        try:
+            with os.scandir(log_dir) as it:
+                for e in it:
+                    try: total += e.stat().st_size
+                    except OSError: pass
+        except OSError:
+            pass
+        _ENCODE_LOGS_SIZE.update(t=now, bytes=total)
+    return _ENCODE_LOGS_SIZE["bytes"] > ENCODE_LOGS_MAX_BYTES
+
 @app.route('/api/download_log')
 @requires_auth
 def download_encode_log():
     job_id = request.args.get('job_id', '')
     if not job_id:
         return abort(400)
-    safe_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', job_id)
+    safe_name = _encode_log_name(job_id)[:-len(".log.gz")]
     log_dir = os.path.abspath("encode_logs")
     log_path = os.path.abspath(os.path.join(log_dir, f"{safe_name}.log.gz"))
     # Path traversal guard
@@ -5270,7 +5789,7 @@ def reclaim_job():
     Only succeeds if the job is currently in a reclaimable state (queued / failed
     with fail_count < 5).  Returns {"status": "ok"} on success so the worker knows
     it is safe to upload the resumed encode."""
-    d = request.json or {}
+    d = _json_body()
     job_id   = str(d.get('job_id', '') or '').strip()
     worker_id = sanitize_input(d.get('worker_id', ''))
     worker_version = sanitize_input(d.get('version', ''))
@@ -5306,7 +5825,7 @@ def verify_source_hash():
     Server compares against the stored hash to detect wrong-file or cheating scenarios.
     Returns {"status": "ok"} on match, {"status": "mismatch"} on mismatch,
     or {"status": "pending"} when the server has not yet computed its hash."""
-    d = request.json or {}
+    d = _json_body()
     job_id    = str(d.get('job_id', '') or '').strip()
     worker_id = sanitize_input(d.get('worker_id', ''))
     worker_hash = str(d.get('source_hash', '')).strip().lower()
@@ -5346,17 +5865,34 @@ def verify_source_hash():
 @app.route('/report_status', methods=['POST'])
 @requires_worker_auth
 def report_status():
-    d = request.json or {}; status = d.get('status')
+    d = _json_body(); status = d.get('status')
     worker_id = sanitize_input(d.get('worker_id'))
     worker_version = sanitize_input(d.get('version'))
-    
+
     if status == 'completed': return jsonify({"status": "ignored"}), 403
+    # Only the states a worker really reports. Anything else was written to the
+    # job as given, so one request could mark a job permanently failed, or
+    # give it a status nothing serves and nothing sweeps.
+    if status not in ('processing', 'downloading', 'uploading', 'paused', 'failed'):
+        return jsonify({"status": "error", "message": "unknown status"}), 400
+    # Numbers only: the progress value is shown on the public dashboard.
+    try:
+        _progress = max(0, min(100, int(float(d.get('progress') or 0))))
+    except (TypeError, ValueError, OverflowError):
+        _progress = 0
+    try:
+        _duration = float(d.get('duration') or 0)
+        if not (0 < _duration < 10 ** 7):
+            _duration = 0
+    except (TypeError, ValueError, OverflowError):
+        _duration = 0
     if status == 'failed':
         err_msg = d.get('error', 'Unknown Error')
         log_event("WARN", f"Worker {worker_id} (v{worker_version}) reported failure: {err_msg}", d.get('job_id'))
 
     _source_unreadable = False
     _src_fail_job = None
+    _counted_fail = False
     with db_lock:
         conn = db_handler.get_connection()
         try:
@@ -5371,10 +5907,10 @@ def report_status():
             base_where = ("WHERE id=? AND COALESCE(chunked, 0)=0 AND worker_id=? "
                           "AND status NOT IN ('completed', 'permanently_failed')")
             sql = f"UPDATE jobs SET status=?, progress=?, last_updated=? {base_where}"
-            params = [status, d.get('progress', 0), datetime.now(), job_id_val, worker_id]
-            if d.get('duration', 0) > 0:
+            params = [status, _progress, datetime.now(), job_id_val, worker_id]
+            if _duration > 0:
                 sql = f"UPDATE jobs SET status=?, progress=?, last_updated=?, duration=? {base_where}"
-                params.insert(3, d.get('duration'))
+                params.insert(3, _duration)
             conn.execute(sql, tuple(params))
             # Workers post the reason as "error" (not "error_msg"); accept
             # both so an older or hand-rolled client is classified too.
@@ -5396,9 +5932,10 @@ def report_status():
             elif status == 'failed':
                 # Only count the failure if this worker actually owned the job
                 # (the UPDATE above changed the row). Re-read to confirm.
-                conn.execute("UPDATE jobs SET fail_count = COALESCE(fail_count, 0) + 1 "
-                             "WHERE id=? AND COALESCE(chunked, 0)=0 AND worker_id=? AND status='failed'",
-                             (job_id_val, worker_id))
+                _cur = conn.execute("UPDATE jobs SET fail_count = COALESCE(fail_count, 0) + 1 "
+                                    "WHERE id=? AND COALESCE(chunked, 0)=0 AND worker_id=? AND status='failed'",
+                                    (job_id_val, worker_id))
+                _counted_fail = _cur.rowcount > 0
                 conn.execute("UPDATE jobs SET status='permanently_failed' WHERE id=? AND COALESCE(fail_count, 0) >= 5 AND status='failed'", (job_id_val,))
             conn.commit()
         finally:
@@ -5407,6 +5944,8 @@ def report_status():
         _note_source_failure()
     if _src_fail_job:
         _note_worker_job_source_failure(*_src_fail_job)
+    if _counted_fail:
+        _note_worker_job_failure(worker_id, job_id_val)
     return jsonify({"status": "received"})
 
 @app.route('/api/stats')
@@ -5722,7 +6261,7 @@ def api_payouts_mark_paid():
     """Settle ledger rows after the daemon has broadcast a transaction.
     Idempotent: rows already paid update nothing, and a pure retry (updated=0)
     writes no history row, so daemon retries after a lost response converge."""
-    data = request.json or {}
+    data = _json_body()
     if not isinstance(data, dict):
         return jsonify({"status": "error", "message": "JSON object required"}), 400
     txid = sanitize_txid(data.get('txid'))
@@ -5828,7 +6367,7 @@ def api_payouts_approve():
     click accumulates unapproved, so there is no open-ended standing approval.
     Covered by the csrf_protect origin check (Basic-auth browsers auto-send
     credentials)."""
-    data = request.json or {}
+    data = _json_body()
     if not isinstance(data, dict):
         return jsonify({"status": "error", "message": "JSON object required"}), 400
     wallet = sanitize_wallet(data.get('wallet'))
@@ -5854,7 +6393,7 @@ def api_payouts_approve():
 def api_payouts_report():
     """Daemon telemetry: heartbeat JSON plus per-wallet address problems, so
     dry-run state, treasury balance, and invalid addresses show in the UI."""
-    data = request.json or {}
+    data = _json_body()
     if not isinstance(data, dict):
         return jsonify({"status": "error", "message": "JSON object required"}), 400
     heartbeat = data.get('heartbeat')
@@ -5958,7 +6497,7 @@ def get_logs():
 @app.route('/api/admin_action', methods=['POST'])
 @requires_auth
 def admin_action():
-    data = request.json or {}; job_id = data.get('job_id'); action = data.get('action')
+    data = _json_body(); job_id = data.get('job_id'); action = data.get('action')
     log_event("WARN", f"Admin performed '{action}' on job", job_id)
     post_commit_logs = []
     purged = None
@@ -5969,6 +6508,9 @@ def admin_action():
             if action == 'delete':
                 c.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
                 c.execute("DELETE FROM chunks WHERE job_id = ?", (job_id,))
+                # The chunk uploads are deleted: credit for them must not be
+                # paid when the same file is added and encoded again.
+                _void_provisional_chunk_credit(c, job_id)
                 _remove_chunk_dir_async(job_id)
             elif action == 'retry':
                 # Chunk FILES stay on disk: a retry that gets chunked again
@@ -5990,6 +6532,7 @@ def admin_action():
                     except OSError as _e:
                         post_commit_logs.append(f"Could not delete output for {job_id}: {_e}")
                 c.execute("DELETE FROM chunks WHERE job_id = ?", (job_id,))
+                _void_provisional_chunk_credit(c, job_id)
                 _remove_chunk_dir_async(job_id)
                 c.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, fail_count=0, "
                           "chunked=0, chunkable=NULL, started_at=NULL, chunk_stall_count=0, "
@@ -6020,7 +6563,7 @@ def admin_action():
                                        penalize=False, disable_chunking=False)
             elif action == 'archive_history':
                 ts = int(time.time())
-                c.execute("SELECT id FROM jobs WHERE status='completed' AND id NOT LIKE 'HISTORY_%'")
+                c.execute("SELECT id FROM jobs WHERE status='completed' AND id NOT GLOB 'HISTORY_[0-9]*'")
                 rows = c.fetchall()
                 for (jid,) in rows:
                     new_id = f"HISTORY_{ts}_{jid}"
@@ -6044,6 +6587,12 @@ def admin_action():
     # busy timeout (60s) WITH db_lock held, freezing every worker endpoint.
     for _msg in post_commit_logs:
         log_event("WARN", _msg)
+
+    # A retry by the admin gives every machine a fresh start on that job.
+    if action in ('retry', 'retry_purge') and job_id:
+        _clear_job_exclusions(job_id)
+    elif action == 'retry_all_failed':
+        _clear_job_exclusions(None)
 
     if action == 'purge_queue':
         # A deliberate shrink of the jobs table: write it to disk now and tell

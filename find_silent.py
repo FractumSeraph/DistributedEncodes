@@ -82,7 +82,7 @@ def load_jobs():
     jobs = {}
     try:
         for job_id, status, meta in conn.execute(
-                "SELECT id, status, stream_meta FROM jobs WHERE id NOT LIKE 'HISTORY_%'"):
+                "SELECT id, status, stream_meta FROM jobs WHERE id NOT GLOB 'HISTORY_[0-9]*'"):
             has_audio = None
             try:
                 if meta:

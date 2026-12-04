@@ -23,6 +23,10 @@ class BootReceiver : BroadcastReceiver() {
                     } catch (_: Exception) {
                         // Not allowed right now (rare); the user can start it from the app.
                     }
+                } else if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+                    // A worker started by hand does not come back after a
+                    // restart of the device: forget that it was running.
+                    settings.wantRunning = false
                 }
             }
         }

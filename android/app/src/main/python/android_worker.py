@@ -4,7 +4,10 @@ inside the Android app, and gives the app a small control surface:
     start(config_json)   load worker.py and run it in a background thread
     pause() / resume()   freeze / continue (charging, Wi-Fi, temperature rules)
     stop(abort)          finish the work in hand, or stop now and hand it back
-    get_state()          JSON: running, paused, version, status line, error
+    hold(on)             take no new work (before an app update); False if the
+                         worker script is too old to know how
+    get_state()          JSON: running, paused, busy (a job slot holds work),
+                         version, status line, error
     get_log(since)       new output lines since a sequence number
 
 The worker updates itself from the manager like any other worker. Here it
@@ -31,6 +34,12 @@ _state = {"running": False, "paused": False, "version": "", "status": "", "job":
 _INFO = re.compile(r'^\[[0-9:]+\] \[[^\]]+\] \[[A-Z]+\] (.*)$')
 _mod = None
 _thread = None
+# What the app last asked for. Applied again whenever a worker script has been
+# loaded: a pause that arrives while the script is still loading (at start, or
+# after the worker updated itself) used to be lost, and the worker then
+# encoded while the app showed "Paused".
+_want_paused = False
+_want_hold = False
 _ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
 
@@ -169,6 +178,11 @@ def _run(cfg):
             _state["version"] = m.WORKER_VERSION
             if _state["stopping"]:
                 break
+            if _want_hold and hasattr(m, "HOLD_NEW_WORK"):
+                m.HOLD_NEW_WORK.set()
+            if _want_paused:
+                m.embedded_pause()
+                _state["paused"] = True
             try:
                 m.run_worker(args)
                 break
@@ -194,29 +208,67 @@ def start(config_json):
     if not isinstance(sys.stdout, _Capture):
         sys.stdout = _Capture(sys.stdout)
         sys.stderr = _Capture(sys.stderr)
+    global _mod, _want_paused, _want_hold
     cfg = json.loads(config_json)
+    _mod = None                # the previous run's script is finished
+    _want_paused = False       # the service pauses again if its rules say so
+    _want_hold = False
     _thread = threading.Thread(target=_run, args=(cfg,), name="fractum-worker", daemon=True)
     _thread.start()
     return True
 
 
 def pause():
+    global _want_paused
+    _want_paused = True
     if _mod is not None and _state["running"] and not _state["paused"]:
         _mod.embedded_pause()
         _state["paused"] = True
 
 
 def resume():
+    global _want_paused
+    _want_paused = False
     if _mod is not None and _state["paused"]:
         _mod.embedded_resume()
         _state["paused"] = False
 
 
 def stop(abort=False):
+    global _want_paused
+    _want_paused = False
     _state["stopping"] = True
     if _mod is not None:
         _mod.embedded_stop(bool(abort))
         _state["paused"] = False
+
+
+def hold(on=True):
+    """Take no new work; the work in hand is finished as usual. The app asks
+    for this when an update is waiting, so that the worker becomes idle.
+    Returns False when the loaded worker script cannot do it."""
+    global _want_hold
+    _want_hold = bool(on)
+    ev = getattr(_mod, "HOLD_NEW_WORK", None) if _mod is not None else None
+    if ev is None:
+        return False
+    if on:
+        ev.set()
+    else:
+        ev.clear()
+    return True
+
+
+def _busy():
+    """Does any job slot hold work (encoding, paused, downloading, uploading)?"""
+    m = _mod
+    if m is None or not is_running():
+        return False
+    try:
+        details = list(getattr(m, "WORKER_DETAILS", {}).values())
+        return any((d or {}).get("file") not in (None, "", "-") for d in details)
+    except Exception:
+        return True            # unsure: say busy, so nothing is thrown away
 
 
 def is_running():
@@ -224,7 +276,7 @@ def is_running():
 
 
 def get_state():
-    return json.dumps(dict(_state, running=is_running()))
+    return json.dumps(dict(_state, running=is_running(), busy=_busy()))
 
 
 def get_log(since=0):

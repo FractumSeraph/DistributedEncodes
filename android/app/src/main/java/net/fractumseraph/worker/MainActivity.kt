@@ -101,8 +101,14 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         lastSiteFetch = 0L
+        // "Wanted running" is remembered across restarts of the app, the
+        // service is not (the app was killed or force-stopped). Without this
+        // the screen said Stopped with Start greyed out.
+        if (settings.wantRunning && !WorkerService.alive) {
+            try { WorkerService.start(this) } catch (_: Exception) { settings.wantRunning = false }
+        }
         handler.post(refresh)
-        Updater.maybeCheck(this)
+        try { Updater.maybeCheck(this) } catch (_: Exception) {}
     }
 
     override fun onPause() {

@@ -39,7 +39,7 @@ _RESTART_EXIT = 75
 _SUPERVISED_ENV = "FRACTUM_SUPERVISED"
 _RESTART_FILE_ENV = "FRACTUM_RESTART_FILE"
 # Settings a restart carries over (set in os.environ by the running worker).
-_CARRY_ENV = ("FRACTUM_SCHEDULE", "FRACTUM_UPDATE_FAILED")
+_CARRY_ENV = ("FRACTUM_SCHEDULE", "FRACTUM_UPDATE_FAILED", "FRACTUM_TUI_BOOTSTRAP")
 
 def _restart(executable, argv):
     """Run argv (argv[0] is the program) in place of this worker."""
@@ -99,6 +99,12 @@ def _supervise(argv):
         except Exception:
             pass
 
+# Set before the restart that follows an install of the TUI library. If the
+# library is still unusable after it (pip "succeeded" with a version that is
+# too old for this Python, or one that does not import), the worker runs
+# without the TUI instead of installing and restarting for ever.
+_BOOTSTRAP_ENV = "FRACTUM_TUI_BOOTSTRAP"
+
 def _bootstrap_textual():
     """Auto-install/upgrade textual if missing or too old, then re-exec.
 
@@ -119,6 +125,9 @@ def _bootstrap_textual():
         reason = f"textual {_tv_str} is too old (>= {'.'.join(str(x) for x in _TEXTUAL_MIN_VERSION)} required)"
     except ImportError:
         reason = "textual not found"
+    if os.environ.get(_BOOTSTRAP_ENV) == "1":
+        print(f"[!] {reason} even after installing it — continuing without the TUI.")
+        return
     print(f"[*] {reason} — attempting automatic install...")
 
     # Attempt 1: plain pip upgrade into current interpreter
@@ -128,6 +137,7 @@ def _bootstrap_textual():
     )
     if result.returncode == 0:
         print("[*] textual installed — restarting...")
+        os.environ[_BOOTSTRAP_ENV] = "1"
         _restart(sys.executable, [sys.executable] + sys.argv)
 
     # Attempt 2: create/reuse a local venv and install there
@@ -159,6 +169,7 @@ def _bootstrap_textual():
         )
         if result2.returncode == 0:
             print(f"[*] textual installed in venv — restarting under {venv_python} ...")
+            os.environ[_BOOTSTRAP_ENV] = "1"
             _restart(venv_python, [venv_python] + sys.argv)
         else:
             print(f"[!] venv pip install failed:\n{result2.stderr.strip()}")
@@ -213,10 +224,13 @@ except ImportError as _e:
 DEFAULT_MANAGER_URL = "https://encode.fractumseraph.net/"
 DEFAULT_USERNAME = "Anonymous"
 DEFAULT_WORKERNAME = f"Node-{int(time.time())}"
-WORKER_VERSION = "3.20.2"
+WORKER_VERSION = "3.21.0"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
+# Set by a host app (the Android app, before it installs an app update): take
+# no new work. Work in hand is finished and uploaded as usual.
+HOLD_NEW_WORK = threading.Event()
 # Set whenever the encoders are killed (Stop, a signal, a forced update). With
 # SHUTDOWN_EVENT alone the worker is draining: active work is allowed to finish.
 ABORT_EVENT = threading.Event()
@@ -243,6 +257,7 @@ PAUSE_REQUESTED = False
 ACTIVE_PROCS = {}
 PROC_LOCK = threading.Lock()
 TUI_APP = None  # Set to WorkerApp instance when running in TUI mode
+TTY_KEYS = '--tty-keys' in sys.argv or os.environ.get('FRACTUM_TTY_KEYS') == '1'
 _TUI_WAS_RUNNING = False  # Set True before app.run(), never cleared; guards safe_print post-TUI
 
 def _plain_log():
@@ -662,6 +677,10 @@ if HAS_TEXTUAL:
 
         BINDINGS = [  # type: ignore[assignment]
             Binding("p", "request_pause", "Pause", show=True, priority=True),
+            # In the TUI the terminal is in raw mode, so Ctrl+C is a key, not
+            # a signal: without this it did nothing (or, on older Textual,
+            # closed the screen and left the encoders running).
+            Binding("ctrl+c", "request_pause", "Pause", show=False, priority=True),
             Binding("q", "request_quit",  "Quit", show=True, priority=True),
         ]
         # Textual's command palette (ctrl+p) has nothing useful here and its
@@ -767,11 +786,16 @@ if HAS_TEXTUAL:
             # subsequent renders to land at wrong positions (e.g. on the stats bar).
             # Mouse-tracking cleanup is handled exclusively by the atexit handler
             # and the reset block that runs after app.run() returns.
-            # Start a fallback key reader on /dev/tty.  On some SSH/tmux setups
-            # Textual's own input driver receives no key events; reading /dev/tty
-            # directly bypasses that entirely.  We only read p/q here so we
-            # don't conflict with Textual's normal key handling in healthy envs.
-            threading.Thread(target=self._tty_key_reader, daemon=True).start()
+            # A fallback key reader on /dev/tty, for SSH/tmux setups where
+            # Textual's own input driver receives no key events. Only on
+            # request (--tty-keys): two readers on one terminal steal each
+            # other's bytes. With it on by default, Textual's input thread was
+            # left blocked after any key press, the app could then not exit by
+            # itself (so a pending update was never applied until someone
+            # pressed a key), a mouse movement closed the pause dialog, and
+            # the shell was left without echo afterwards.
+            if TTY_KEYS:
+                threading.Thread(target=self._tty_key_reader, daemon=True).start()
 
         def _tty_key_reader(self) -> None:
             """Read single chars from /dev/tty to set _TUI_SIGNAL as a fallback
@@ -780,13 +804,12 @@ if HAS_TEXTUAL:
             try:
                 import tty, termios, atexit
                 tty_fd = open('/dev/tty', 'rb', buffering=0)
-                old = termios.tcgetattr(tty_fd)
-                # Register atexit BEFORE entering cbreak mode so the terminal is
-                # always restored even if the daemon thread is killed mid-read on
-                # program exit (blocking read(1) won't unblock for the finally).
+                # The terminal is NOT restored from here: this thread starts
+                # after Textual switched it to raw mode, so the settings read
+                # now are raw mode, and writing them back at exit undid
+                # Textual's own restore (no echo, no Ctrl+C in the shell).
                 def _restore_tty():
                     try:
-                        termios.tcsetattr(tty_fd, termios.TCSADRAIN, old)
                         tty_fd.close()
                     except Exception:
                         pass
@@ -808,8 +831,8 @@ if HAS_TEXTUAL:
                                 _TUI_SIGNAL = 'choice:stop'
                             elif c == 't':
                                 _TUI_SIGNAL = 'choice:timer'
-                            elif c == '\x1b':
-                                _TUI_SIGNAL = 'choice:continue'
+                            # (A bare ESC is not "continue": every arrow key
+                            # and mouse report starts with one.)
                         else:
                             if c == 'p' and _TUI_SIGNAL is None:
                                 _TUI_SIGNAL = 'pause'
@@ -868,7 +891,10 @@ if HAS_TEXTUAL:
             self._sync_rows()
             self._update_subtitle()
             # A timed finish while a dialog is open: it no longer applies.
-            if SHUTDOWN_EVENT.is_set() and isinstance(self.screen, (PauseModal, ScheduleModal)):
+            # (Not a pause dialog the user just opened: closing that one without
+            # an answer would leave the encodes frozen with nothing on screen.)
+            if SHUTDOWN_EVENT.is_set() and not PAUSE_REQUESTED \
+                    and isinstance(self.screen, (PauseModal, ScheduleModal)):
                 try:
                     self.pop_screen()
                 except Exception:
@@ -1074,6 +1100,11 @@ if HAS_TEXTUAL:
             kill_processes()
             self.exit()
 
+        async def action_quit(self) -> None:
+            # Textual's own quit (Ctrl+Q; Ctrl+C on older versions) must stop
+            # the encoders too, not just close the screen.
+            self.action_request_quit()
+
 
 def _run_text_pause_menu() -> str:
     """Synchronous text pause menu shown when the TUI is suspended.
@@ -1185,8 +1216,100 @@ def log(worker_id, message, level="INFO"):
     timestamp = datetime.now().strftime("%H:%M:%S")
     safe_print(f"[{timestamp}] [{worker_id}] [{level}] {message}")
 
+# A subtitle line that lasts longer than about 35 minutes cannot be written to
+# an mp4 (its duration overflows the muxer's 32-bit field): FFmpeg stops with
+# "Application provided duration: ... is invalid" when it reaches that line,
+# an hour into the film, on every attempt. This filter ends such a line when
+# the next one starts (or after 10 seconds when it is the last), which is what
+# a player would show anyway. It is added only after an encode hit the error,
+# so ordinary files are written exactly as before.
+SUBTITLE_CLAMP_ARGS = ['-bsf:s', 'setts=duration=if(eq(NEXT_PTS\\,NOPTS)\\,min(DURATION\\,10/TB)'
+                                 '\\,min(DURATION\\,NEXT_PTS-PTS))']
+
+def _is_subtitle_duration_error(line):
+    return 'application provided duration' in (line or '').lower()
+
+def _clamp_subtitle_durations(cmd):
+    """Add SUBTITLE_CLAMP_ARGS after the subtitle codec in an FFmpeg command.
+    Returns False when the command has no subtitle codec or has it already."""
+    if '-bsf:s' in cmd:
+        return False
+    for i in range(len(cmd) - 1):
+        if cmd[i] == '-c:s':
+            cmd[i + 2:i + 2] = SUBTITLE_CLAMP_ARGS
+            return True
+    return False
+
+def _duration_without_subtitle_overrun(data, fmt_dur):
+    """The length of the film itself when a subtitle line outlasts it.
+
+    A container's duration is the end of its last packet, subtitles included.
+    One subtitle line with an absurd end time (in "Love Ranch" it ends 17
+    minutes after the film does) therefore stretches the duration: the job is
+    planned with chunks that do not exist, and a complete encode is rejected
+    as truncated. When the container claims more than its longest video or
+    audio stream, that stream's length is the real one. Stream lengths come
+    from the stream itself or, in Matroska, from its DURATION tag; when
+    neither is there, the container's figure is kept."""
+    try:
+        streams = data.get('streams', [])
+        if not any(s.get('codec_type') == 'subtitle' for s in streams):
+            return fmt_dur
+        best = 0.0
+        for s in streams:
+            if s.get('codec_type') not in ('video', 'audio'):
+                continue
+            if (s.get('disposition') or {}).get('attached_pic'):
+                continue
+            val = 0.0
+            try:
+                val = float(s.get('duration') or 0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if val <= 0:
+                tag = ''
+                for k, v in (s.get('tags') or {}).items():
+                    if k.upper().startswith('DURATION'):
+                        tag = str(v)
+                        break
+                parts = tag.split(':')
+                if len(parts) == 3:
+                    try:
+                        val = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+                    except ValueError:
+                        val = 0.0
+            best = max(best, val)
+        if best > 0 and fmt_dur > best + max(5.0, 0.01 * best):
+            return best
+    except Exception:
+        pass
+    return fmt_dur
+
+def _unique_temp_tag(text, keep=60):
+    """A file-name-safe tag that is unique per text. Cutting the cleaned name
+    at 80 characters made two episodes of one long-named series share a
+    partial file (and all chunks of such a job one output name)."""
+    safe = re.sub(r'[^a-zA-Z0-9_-]', '_', str(text))
+    return f"{safe[:keep]}_{hashlib.md5(str(text).encode('utf-8', 'replace')).hexdigest()[:10]}"
+
+def _kill_leftover_encoders():
+    """At interpreter exit: no FFmpeg of ours may outlive the worker."""
+    try:
+        with PROC_LOCK:
+            procs = list(ACTIVE_PROCS.values())
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
 def signal_handler(sig, frame):
     global PAUSE_REQUESTED, _TUI_SIGNAL
+    if sig == getattr(signal, 'SIGHUP', None):
+        sig = signal.SIGTERM                # same thing: stop now, hand the work back
     if platform.system() == 'Windows':
         SHUTDOWN_EVENT.set()
         try: kill_processes()
@@ -2757,7 +2880,11 @@ class _StreamWatch:
 
     def _run(self):
         while not self._stop.wait(1.0):
-            if SHUTDOWN_EVENT.is_set():
+            # Only an abort ends the watch. While the worker is finishing its
+            # work (Finish, a timed stop, an update waiting) a frozen FFmpeg
+            # must still be killed and retried: with the watch off, one stuck
+            # encode kept the worker from ever stopping or updating.
+            if ABORT_EVENT.is_set():
                 continue
             if PAUSE_REQUESTED:
                 self._was_paused = True
@@ -3022,7 +3149,13 @@ def _windows_native_arch():
         k = ctypes.windll.kernel32
         fn = getattr(k, 'IsWow64Process2', None)
         if fn is not None:
+            # Declare the argument types: the pseudo-handle is 64 bits wide on
+            # 64-bit Python, and without them ctypes refused it ("int too long
+            # to convert"), so an x64 Python on Windows-on-ARM always got the
+            # slower emulated x64 FFmpeg.
             k.GetCurrentProcess.restype = wintypes.HANDLE
+            fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_ushort), ctypes.POINTER(ctypes.c_ushort)]
+            fn.restype = wintypes.BOOL
             pm, nm = ctypes.c_ushort(0), ctypes.c_ushort(0)
             if fn(k.GetCurrentProcess(), ctypes.byref(pm), ctypes.byref(nm)):
                 return {0xAA64: 'arm64', 0x8664: 'x64', 0x014C: 'x86'}.get(nm.value)
@@ -3746,11 +3879,27 @@ def check_ffmpeg(override=None, manager_url=None):
     sys.exit(1)
 
 
-def verify_connection(manager_url):
-    try:
-        if requests.get(manager_url, timeout=10).status_code < 400: return True
-    except: pass
-    print(f"[!] Could not connect to {manager_url}"); return False
+def verify_connection(manager_url, wait_minutes=10):
+    """Can the manager be reached? Keeps trying for a while: one refused
+    connection (the manager restarting, a 502 from its proxy, the network not
+    up yet after boot) used to end a worker that had run for days, right at
+    its automatic restart after an update."""
+    deadline = time.time() + wait_minutes * 60
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            if requests.get(manager_url, timeout=10).status_code < 400:
+                return True
+        except Exception:
+            pass
+        if time.time() >= deadline or SHUTDOWN_EVENT.is_set():
+            print(f"[!] Could not connect to {manager_url}")
+            return False
+        if attempt == 1:
+            print(f"[!] Could not connect to {manager_url}; trying again for up to {wait_minutes} minutes "
+                  "(Ctrl+C to stop)...")
+        SHUTDOWN_EVENT.wait(min(30, 5 * attempt))
 
 
 def _ensure_temp_writable(temp_dir):
@@ -3903,6 +4052,8 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                 d.update({"phase": "Quota", "pct": 0, "file": "-", "job_start": 0.0})
             elif msg == "Scheduled":
                 d.update({"phase": "Scheduled", "pct": 0, "file": "-", "job_start": 0.0})
+            elif msg == "Holding":
+                d.update({"phase": "Holding", "pct": 0, "file": "-", "job_start": 0.0})
             else:
                 d["phase"] = msg
         
@@ -4001,7 +4152,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
         input_flags = [] if _is_local else _http_input_flags(ffmpeg_http_headers)
         # Per-chunk output name: a leaked/killed ffmpeg from a previous chunk
         # must never share an output path with the current one.
-        _co_safe = re.sub(r'[^a-zA-Z0-9_-]', '_', f"{job_id}_{kind}_{idx}")[:80]
+        _co_safe = _unique_temp_tag(f"{job_id}_{kind}_{idx}")
         out_path = os.path.join(temp_dir, f"chunk_out_{_co_safe}{ENCODING_CONFIG['OUTPUT_EXT']}")
         raw_log_path = os.path.join(temp_dir, "chunk_encode.log")
         gz_log_path = os.path.join(temp_dir, "chunk_encode.log.gz")
@@ -4121,6 +4272,9 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                         res = subprocess.run(cmd_probe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                              encoding='utf-8', errors='replace', timeout=60)
                         probe_data = json.loads(res.stdout)
+                        if res.returncode != 0 or not probe_data.get('streams'):
+                            probe_data = None
+                            raise RuntimeError(f"ffprobe could not read the source (exit code {res.returncode})")
                         break
                     except Exception as _pe:
                         if _pa < 2:
@@ -4179,6 +4333,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
         # same outage. Wait it out instead of handing the chunk back as failed.
         _MAX_ATT = 5
         proc = None; log_buffer = []; _trunc_note = None; _stall_salvaged = False
+        _sub_dur_seen = False; _subs_clamped = False
         _src_retry_delays = [30, 120, 300]
         _src_retries = 0
         report_chunk("processing", 0)
@@ -4214,6 +4369,11 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                     log(worker_id, f"Chunk encode failed (rc="
                                    f"{_ffmpeg_rc_text(proc.returncode) if proc else '?'}). "
                                    f"Retrying in {_delay}s...", "WARN")
+                    if _sub_dur_seen and not _subs_clamped and _clamp_subtitle_durations(cmd):
+                        _subs_clamped = True
+                        _delay = 2
+                        log(worker_id, f"A subtitle line is too long for an mp4 — retrying with such lines "
+                                       f"ended where the next one starts ({chunk_tag}).", "WARN")
                     if slice_args and not _trunc_note:
                         # The encode itself failed. The audio slice is an
                         # extra the chunk does not depend on: retry without
@@ -4263,6 +4423,8 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                         line = proc.stdout.readline()
                         if line:
                             log_buffer.append(line); log_buffer = log_buffer[-50:]
+                            if _is_subtitle_duration_error(line):
+                                _sub_dur_seen = True
                             raw_log.write(line); raw_log.flush()
                         if not line and proc.poll() is not None: break
                         if "out_time=" in line and "N/A" not in line and prog_total > 0:
@@ -4473,6 +4635,10 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
             update_status("Retired")
             log(worker_id, "Slot retired by auto jobs.")
             break
+        if HOLD_NEW_WORK.is_set():
+            update_status("Holding")
+            time.sleep(2)
+            continue
         if not schedule_window_open():
             # Outside the daily window (or before a start time): the work in
             # hand has finished; take nothing new until the window opens.
@@ -4606,6 +4772,13 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                         try:
                             if os.path.exists(_fp): os.remove(_fp)
                         except: pass
+                    # The job was just claimed again for this resume: give it
+                    # back, or it sits "processing" under this worker (which
+                    # will not be offered it) until the manager's 4-hour
+                    # timeout. "Resume failed" is not counted against the job.
+                    job_id = _r_job_id
+                    post_status("failed", error_msg="Resume failed: the partial encode was unusable")
+                    job_id = None
                     continue
                 _r_total_sec = _r_chk.get('total_sec', 0)
                 _r_total_min = _r_chk.get('total_min', 0)
@@ -4636,8 +4809,10 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                     # Trim part1 to a clean keyframe boundary using stream-copy (no re-encode)
                     _r_trim_pt = max(0.0, _r_partial_dur - 5.0)
                     _r_trim_rc = subprocess.run(
+                        # -map 0: without it only one video and one audio
+                        # stream are copied, and the subtitles were lost.
                         [FFMPEG_CMD, '-y', '-i', _r_partial,
-                         '-t', str(_r_trim_pt), '-c', 'copy', _r_p1],
+                         '-t', str(_r_trim_pt), '-map', '0', '-c', 'copy', _r_p1],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                         encoding='utf-8', errors='replace', timeout=300)
                     if _r_trim_rc.returncode != 0 or not os.path.exists(_r_p1):
@@ -4679,7 +4854,14 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                            '-b:a', ENCODING_CONFIG["AUDIO_BITRATE"],
                            '-ac', ENCODING_CONFIG["AUDIO_CHANNELS"],
                            '-af', _r_af,
-                           '-c:s', ENCODING_CONFIG["SUBTITLE_CODEC"],
+                           '-c:s', ENCODING_CONFIG["SUBTITLE_CODEC"]]
+                        + (SUBTITLE_CLAMP_ARGS if _r_si else [])
+                        # -ss 0 on the output side: a subtitle line that began
+                        # before the seek point arrives with a negative time,
+                        # and make_zero then moved the WHOLE remainder later by
+                        # that much (a frozen picture and silence at the join).
+                        # This drops what lies before the start instead.
+                        + ['-ss', '0',
                            '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
                            '-progress', 'pipe:1', _r_p2])
 
@@ -4696,8 +4878,17 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                     with PROC_LOCK: ACTIVE_PROCS[worker_id] = _r_rem
                     _r_last_rep = 0
                     _r_pos = -1.0; _r_adv = time.time(); _r_stalled = False
+                    _r_was_paused = False
                     while True:
                         if SHUTDOWN_EVENT.is_set(): _r_rem.terminate(); break
+                        if PAUSE_REQUESTED:
+                            _r_was_paused = True
+                        elif _r_was_paused:
+                            # Time spent paused is not a stall. (A pause of 15
+                            # minutes used to end the resumed encode and throw
+                            # the partial away.)
+                            _r_was_paused = False
+                            _r_adv = time.time()
                         if not PAUSE_REQUESTED and time.time() - _r_adv > _StreamWatch.STALL_KILL_SEC:
                             _r_stalled = True
                             try: _r_rem.kill()
@@ -4705,11 +4896,13 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                             break
                         _r_ln = _r_rem.stdout.readline()
                         if not _r_ln and _r_rem.poll() is not None: break
-                        if "out_time=" in _r_ln and "N/A" not in _r_ln and _r_total_sec > 0:
+                        if "out_time=" in _r_ln and "N/A" not in _r_ln:
                             try:
                                 _r_cur = get_seconds(_r_ln.split('=')[1].strip())
                                 if _r_cur > _r_pos + 0.001:
                                     _r_pos = _r_cur; _r_adv = time.time()
+                                if _r_total_sec <= 0:
+                                    continue          # no percentage without a known length
                                 _r_ov  = min(100, int((_r_p1_dur + _r_cur) / _r_total_sec * 100))
                                 update_status(f"Enc {_r_ov}%")
                                 if time.time() - _r_last_rep > 10:
@@ -4740,7 +4933,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                             _cf.write(f"file '{_cp_abs}'\n")
                     _r_cat_rc = subprocess.run(
                         [FFMPEG_CMD, '-y', '-f', 'concat', '-safe', '0',
-                         '-i', _r_clist, '-c', 'copy', '-movflags', '+faststart', _r_merged],
+                         '-i', _r_clist, '-map', '0', '-c', 'copy', '-movflags', '+faststart', _r_merged],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                         encoding='utf-8', errors='replace', timeout=600)
                     if _r_cat_rc.returncode != 0 or not os.path.exists(_r_merged):
@@ -4856,6 +5049,11 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                                         "version": WORKER_VERSION,
                                     }, headers=get_auth_headers(), timeout=10)
                                 except Exception: pass
+                                # A crash here is this machine's problem far
+                                # more often than the chunk's (a full disk, a
+                                # folder it cannot write): do not take and
+                                # fail the next one straight away.
+                                SHUTDOWN_EVENT.wait(60)
                             continue
                         elif cdata.get("status") == "retry":
                             # Manager is splitting a video right now — wait for
@@ -4912,8 +5110,12 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                 # job in a thread wrote to the same encoded.mp4, so a stale
                 # checkpoint for job A could be resumed against job B's bytes and
                 # uploaded as A — silent content corruption.
-                _dst_safe_id = re.sub(r'[^a-zA-Z0-9_-]', '_', str(job_id))[:80]
+                _dst_safe_id = _unique_temp_tag(job_id)
                 local_dst = os.path.join(temp_dir, f"encoded_{_dst_safe_id}{ENCODING_CONFIG['OUTPUT_EXT']}")
+                # Defined here, not at first use: a stop between taking the job
+                # and starting FFmpeg reached the clean-up below without them.
+                raw_log_path = os.path.join(temp_dir, "encode.log")
+                gz_log_path = os.path.join(temp_dir, "encode.log.gz")
 
                 # FFmpeg auth header string (format required by libavformat HTTP demuxer)
                 ffmpeg_http_headers = f"X-Worker-Token: {WORKER_SECRET}\r\n"
@@ -5046,8 +5248,17 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                                 '-v', 'quiet', '-print_format', 'json', '-show_streams', '-show_format', dl_url]
                         res = subprocess.run(cmd_probe, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', errors='replace', timeout=60)
                         _pd = json.loads(res.stdout)
+                        # ffprobe prints "{}" and exits 1 when it cannot open
+                        # the source (one 503 is enough). Taken as a result,
+                        # that read as "no audio, no subtitles" and a silent
+                        # film was encoded and accepted.
+                        if res.returncode != 0 or not any(
+                                st.get('codec_type') == 'video' for st in _pd.get('streams', [])):
+                            raise RuntimeError(f"ffprobe could not read the source (exit code {res.returncode})")
                         dur = _pd.get('format', {}).get('duration')
-                        if dur: total_sec = float(dur); total_min = int(total_sec / 60)
+                        if dur:
+                            total_sec = _duration_without_subtitle_overrun(_pd, float(dur))
+                            total_min = int(total_sec / 60)
 
                         audio_streams = [s for s in _pd.get('streams', []) if s['codec_type'] == 'audio']
                         if audio_streams:
@@ -5092,9 +5303,15 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                 try:
                     _disk_free = shutil.disk_usage(temp_dir).free
                     if _disk_free < 500 * 1024 * 1024:
-                        log(worker_id, f"Low disk space: {_disk_free/1024**2:.0f} MB free, need 500 MB. Skipping.", "ERROR")
-                        post_status("failed", error_msg="Insufficient disk space")
-                        report_error(job_id, "disk_space", f"Only {_disk_free/1024**2:.0f} MB free, need 500 MB")
+                        # Hand the job straight back ("Aborted" is not counted
+                        # against it) and wait. This used to mark the job
+                        # failed and take the next one at once: one worker with
+                        # a full disk failed 400 jobs in 23 seconds.
+                        log(worker_id, f"Low disk space: {_disk_free/1024**2:.0f} MB free, need 500 MB. "
+                                       "Handing the job back and waiting 10 minutes.", "ERROR")
+                        post_status("failed", error_msg="Aborted: insufficient disk space on the worker")
+                        update_status("Disk full")
+                        SHUTDOWN_EVENT.wait(600)
                         continue
                 except Exception as _disk_e:
                     log(worker_id, f"Disk space check error: {_disk_e}", "WARN")
@@ -5211,7 +5428,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                 })
 
                 proc = None; enc_time = 0; _wf_trunc_note = None; _wf_stall_salvaged = False
-                _subs_dropped = False
+                _subs_dropped = False; _subs_clamped = False; _sub_dur_seen = False
                 log_buffer = []  # defined before the loop: a pre-first-attempt
                                  # shutdown must not NameError the failure dump
                 for _enc_attempt in range(3):
@@ -5225,8 +5442,13 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                         # attempts and left the job permanently_failed 51 minutes
                         # into an 86-minute encode. Drop the subtitles and retry:
                         # video+audio is worth far more than a failed job.
-                        if (not _subs_dropped and _sub_map_args
-                                and any('movenc' in l or 'next_dts' in l for l in log_buffer)):
+                        if (_sub_dur_seen and _sub_map_args and not _subs_clamped and not _subs_dropped
+                                and _clamp_subtitle_durations(cmd)):
+                            _subs_clamped = True
+                            log(worker_id, "A subtitle line is too long for an mp4 — retrying with such "
+                                           "lines ended where the next one starts.", "WARN")
+                        elif (not _subs_dropped and _sub_map_args
+                                and (_sub_dur_seen or any('movenc' in l or 'next_dts' in l for l in log_buffer))):
                             for _pair in range(0, len(_sub_map_args), 2):
                                 _flag, _val = _sub_map_args[_pair], _sub_map_args[_pair + 1]
                                 for _i in range(len(cmd) - 1):
@@ -5236,6 +5458,21 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                             _subs_dropped = True
                             log(worker_id, "mp4 muxer assertion (bad subtitle timestamps) — "
                                            "retrying WITHOUT subtitles.", "WARN")
+                            # A later resume must not add subtitles to the rest.
+                            try:
+                                with open(_chk_path) as _cf:
+                                    _cd = json.load(_cf)
+                                _cd["subtitle_indices"] = []
+                                _save_resume_checkpoint(_chk_path, _cd)
+                            except Exception:
+                                pass
+                            try:
+                                report_error(job_id, "subtitles_dropped",
+                                             "Encoded without subtitles: the mp4 muxer rejected them.",
+                                             _error_tail(log_buffer))
+                            except Exception:
+                                pass
+                        _sub_dur_seen = False
                         # Same reasoning as the chunk path: a source we could
                         # not read is worth waiting out, an encode that failed
                         # on its own is not.
@@ -5304,11 +5541,23 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                                 line = proc.stdout.readline()
                                 if line:
                                     log_buffer.append(line); log_buffer = log_buffer[-50:]
+                                    if _is_subtitle_duration_error(line):
+                                        _sub_dur_seen = True
                                     raw_log.write(line)
                                     raw_log.flush()
 
                                 if not line and proc.poll() is not None: break
 
+                                if "out_time=" in line and "N/A" not in line and total_sec <= 0:
+                                    # A source without a duration in its
+                                    # container: there is no percentage, but
+                                    # the encode IS moving. Without telling the
+                                    # watch, a healthy encode was killed after
+                                    # 30 minutes as "could not open the source".
+                                    try:
+                                        watch.note_progress(0, get_seconds(line.split('=')[1].strip()))
+                                    except Exception:
+                                        pass
                                 if "out_time=" in line and "N/A" not in line and total_sec > 0:
                                     try:
                                         time_str = line.split('=')[1].strip()
@@ -5466,6 +5715,16 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                             d["phase"] = "Failed"
                             d["jobs_failed"] = d.get("jobs_failed", 0) + 1
                         err_msg = f"Upload failed: {_up_detail}"
+                        if SHUTDOWN_EVENT.is_set():
+                            # The worker is stopping, so the upload was tried
+                            # once only. Keep the finished encode and its
+                            # checkpoint: the next start uploads it as it is.
+                            # ("Aborted" is not counted against the job.)
+                            err_msg = "Aborted: upload interrupted by shutdown (the finished encode is kept)"
+                            try:
+                                _keep_partial = os.path.exists(local_dst) and os.path.getsize(local_dst) > 0
+                            except OSError:
+                                _keep_partial = False
                         log(worker_id, err_msg, "ERROR")
                         post_status("failed", error_msg=err_msg)
                         upload_encode_log()
@@ -5730,6 +5989,13 @@ def run_worker(args):
     if not EMBEDDED:
         signal.signal(signal.SIGINT, signal_handler)
         signal.signal(signal.SIGTERM, signal_handler)
+        if hasattr(signal, 'SIGHUP'):
+            # The terminal window was closed or the SSH session dropped. With
+            # no handler the worker died at once and its FFmpeg processes (in
+            # their own sessions) kept encoding unseen.
+            signal.signal(signal.SIGHUP, signal_handler)
+        import atexit as _atexit_kill
+        _atexit_kill.register(_kill_leftover_encoders)
     
     _force_tui = getattr(args, 'force_tui', False)
 
@@ -5854,6 +6120,17 @@ def run_worker(args):
         _TUI_WAS_RUNNING = True
         app.run()
         TUI_APP = None
+        # However the TUI ended (its own quit key, a crash inside it): nothing
+        # may keep encoding unseen. FFmpeg runs in its own session, so it would
+        # survive this process and write into a folder the next start reuses.
+        if any(t.is_alive() for t in list(threads)) and not SHUTDOWN_EVENT.is_set():
+            SHUTDOWN_EVENT.set()
+            try: kill_processes()
+            except Exception: pass
+        if ABORT_EVENT.is_set():
+            # Give the slots a moment to hand their work back to the manager,
+            # as the plain mode does; otherwise it waits there for a timeout.
+            _grace_join(threads, 8)
         # Explicit terminal reset after a clean exit — Textual should have
         # done this itself, but belt-and-suspenders for any missed sequences.
         try:
@@ -6011,7 +6288,9 @@ def run_worker(args):
                 try: _input_src.close()
                 except: pass
 
-    if UPDATE_AVAILABLE:
+    if UPDATE_AVAILABLE and not ABORT_EVENT.is_set():
+        # (Not after Q, Stop or a kill: the user asked the worker to end, and
+        # restarting it here would take new work that is then cut off.)
         # Before re-exec'ing into the new version, make sure every worker
         # thread has actually stopped and its ffmpeg child is dead. Otherwise
         # a sibling thread's ffmpeg (started with start_new_session=True)
@@ -6065,6 +6344,9 @@ def build_arg_parser():
     parser.add_argument("--daily-quota", type=float, default=0, help="Daily download limit in GB (0 = unlimited)")
     parser.add_argument("--watermark", action="store_true", default=False, help="Burn the @FractumSeraph watermark into encoded video")
     parser.add_argument("--no-tui", action="store_true", default=False, help="Disable Textual TUI and use plain terminal output")
+    parser.add_argument("--tty-keys", action="store_true", default=False,
+                        help="TUI: also read keys straight from the terminal. Only for SSH/tmux setups where "
+                             "P and Q do nothing; it can make other keys and the mouse misbehave")
     parser.add_argument("--force-tui", action="store_true", default=False, help="Force Textual TUI even in SSH/tmux environments (may have input issues)")
     parser.add_argument("--max-size-mb", type=int, default=0, help="Skip source files larger than this size in MB (0 = no limit)")
     parser.add_argument("--ffmpeg", default=None, metavar="PATH",

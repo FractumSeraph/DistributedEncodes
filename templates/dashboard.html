@@ -531,7 +531,7 @@
                     const baseName = (tagMatch ? tagMatch[1] : String(j.file)).split('/').pop();
                     const chunkTag = tagMatch ? tagMatch[2].trim() : '';
                     const cleanName = chunkTag ? `${baseName} ${chunkTag}` : baseName;
-                    const pct = j.progress || 0;
+                    const pct = Math.max(0, Math.min(100, Number(j.progress) || 0));
                     const who = j.workername
                         ? `${escapeHTML(j.username)} <span style="color:var(--text-dim); font-weight:normal;">· ${escapeHTML(j.workername)}</span>`
                         : escapeHTML(j.username);

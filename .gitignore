@@ -9,3 +9,13 @@ encode_logs/
 *.db-shm
 wedge_dumps/
 runtime_config.json
+worker_exclusions.json
+# Data a running manager creates next to the code
+completed_media/
+source_media/
+db_backups/
+*.bak
+*.rejected_ram
+*.rejected_ram-wal
+*.rejected_ram-shm
+FractumWorker.apk

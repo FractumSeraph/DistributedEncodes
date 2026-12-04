@@ -99,6 +99,7 @@ class WorkerService : Service() {
             return START_NOT_STICKY
         }
         settings.wantRunning = true
+        alive = true
         if (!monitoring && !stopRequested) beginMonitoring()
         return START_STICKY
     }
@@ -192,8 +193,13 @@ class WorkerService : Service() {
         stopRequested = true
         settings.wantRunning = false
         if (workerRunning()) {
-            py.callAttr("stop", abort)
-            updateNotification(if (abort) "Stopping..." else "Finishing the current work, then stopping")
+            // "Finish" while paused (unplugged, off Wi-Fi, too warm) cannot
+            // finish anything without breaking the rule that paused it: the
+            // worker would be resumed with no wake lock and nothing would
+            // pause it again. Hand the work back instead.
+            val now = abort || pausedReason != null
+            py.callAttr("stop", now)
+            updateNotification(if (now) "Stopping..." else "Finishing the current work, then stopping")
         } else {
             shutdown()
         }
@@ -203,14 +209,16 @@ class WorkerService : Service() {
         override fun run() {
             if (started && !py.callAttr("is_running").toBoolean()) {
                 started = false
-                val error = JSONObject(py.callAttr("get_state").toString()).optString("error")
                 when {
                     stopRequested -> { shutdown(); return }
-                    handingBack -> { handingBack = false; pausedReason = null }
-                    settings.autoStart -> { retryAt = now() + RETRY_AFTER_ERROR_MS }   // keep trying
+                    // Handed back after a long pause: fresh work as soon as the rules allow.
+                    handingBack -> { handingBack = false; pausedReason = null; retryAt = 0L }
+                    // Ended on its own, with or without an error (a refused
+                    // token ends it without one): wait before trying again,
+                    // or it would restart every few seconds for ever.
+                    settings.autoStart -> { retryAt = now() + RETRY_AFTER_ERROR_MS }
                     else -> { shutdown(); return }   // ended on its own: the app shows why
                 }
-                if (error.isEmpty()) retryAt = 0L
                 releaseLocks()
             }
             if (workerRunning() && pausedReason != null && !handingBack &&
@@ -268,11 +276,13 @@ class WorkerService : Service() {
         started = false
         pausedReason = null
         settings.wantRunning = false
+        alive = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
+        alive = false
         handler.removeCallbacksAndMessages(null)
         releaseLocks()
         super.onDestroy()
@@ -338,5 +348,8 @@ class WorkerService : Service() {
 
         /** Shared with the screen: why the worker is paused or waiting, if it is. */
         @Volatile var lastPauseReason: String? = null
+
+        /** The service is running in this process. */
+        @Volatile var alive = false
     }
 }

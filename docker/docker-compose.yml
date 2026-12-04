@@ -9,16 +9,20 @@ services:
 
     stop_grace_period: 30s
 
-    environment:
-      - WORKER_SECRET=DefaultInsecureSecret
+    # The worker token comes with the worker script the container downloads
+    # from the manager. Only set WORKER_SECRET here to override that:
+    # environment:
+    #   - WORKER_SECRET=YourToken
+
+    # To focus on one series, add a line  --series-id 1  inside the block
+    # below. (No comments inside the block: everything in it, "#" included,
+    # is passed to the worker as arguments.)
     command: >
       --manager "https://encode.fractumseraph.net/"
       --username "DockerUser"
       --workername "ContainerNode"
       --jobs auto
-      # Remove the '#' below to focus on a specific series
-      # --series-id 1
-      
+
     # [OPTIONAL] RAM Disk Configuration
     # Uncomment the section below to write temporary files to RAM.
     # This reduces SSD wear and improves speed, but requires ~3GB RAM per job.
