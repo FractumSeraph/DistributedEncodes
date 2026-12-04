@@ -809,12 +809,18 @@ def backup_database():
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         dest_path = os.path.join(DB_BACKUP_DIR, f"{base}.{stamp}.bak")
         tmp_path = dest_path + ".tmp"
-        src = sqlite3.connect(db_handler.active_db_path)
+        # Read-only (this must never create the live file), and one read
+        # transaction around both the count and the copy: counted separately,
+        # a job added or removed in between failed the check of a good backup.
+        src = DatabaseHandler._open_readonly(db_handler.active_db_path)
+        src.isolation_level = None
         dst = sqlite3.connect(tmp_path)
         try:
+            src.execute("BEGIN")
             live_jobs = DatabaseHandler._count_jobs(src)
             with dst:
                 src.backup(dst)
+            src.execute("COMMIT")
         finally:
             dst.close(); src.close()
         # Check the copy before it counts as a backup (and before anything
@@ -1060,9 +1066,9 @@ def _auto_update_loop():
             # on-disk HEAD against the commit we actually started from.
             if _STARTUP_GIT_HEAD:
                 cur = (_git('rev-parse', 'HEAD').stdout or '').strip()
-                if cur and cur != _STARTUP_GIT_HEAD:
-                    if cur in refused:
-                        continue
+                # (A version already refused falls through to the fetch below:
+                # the fix for it arrives from origin.)
+                if cur and cur != _STARTUP_GIT_HEAD and cur not in refused:
                     why = _check_new_code()
                     if why:
                         refused.add(cur)
@@ -1089,7 +1095,10 @@ def _auto_update_loop():
             last_fetch = time.monotonic()
 
             if _git('fetch', 'origin', branch).returncode != 0:
-                continue  # network/remote hiccup — try again next cycle
+                # Network/remote hiccup: try again in about ten minutes, not
+                # a whole interval later.
+                last_fetch = time.monotonic() - interval + 600
+                continue
             local  = _git('rev-parse', 'HEAD').stdout.strip()
             remote = _git('rev-parse', f'origin/{branch}').stdout.strip()
             if not local or not remote or local == remote:
@@ -1107,9 +1116,18 @@ def _auto_update_loop():
                 log_event("ERROR", f"Auto-update refused: version {remote[:7]} from origin/{branch} fails its "
                                    f"start-up check and was not installed: {why}")
                 continue
-            pull = _git('pull', '--ff-only', 'origin', branch)
+            # Exactly the commit that was just tested (a pull would fetch again
+            # and could bring in a newer, untested one).
+            pull = _git('merge', '--ff-only', remote)
             if pull.returncode != 0:
-                log_event("ERROR", f"Auto-update pull failed: {(pull.stderr or '')[-300:]}")
+                refused.add(remote)      # diverged history: say it once, not every interval
+                log_event("ERROR", f"Auto-update could not fast-forward to {remote[:7]}: "
+                                   f"{(pull.stderr or pull.stdout or '')[-300:]}")
+                continue
+            if _git('rev-parse', 'HEAD').stdout.strip() == local:
+                # Nothing moved: this clone has commits origin does not have.
+                # Restarting for that would repeat every interval for ever.
+                refused.add(remote)
                 continue
             log_event("WARN", f"Auto-update: {local[:7]} -> {remote[:7]} from origin/{branch}.")
             # Best-effort dependency refresh, mirroring update.sh
@@ -1416,7 +1434,11 @@ def csrf_protect():
              return jsonify({"status": "error", "message": "CSRF Blocked: Origin Mismatch"}), 403
 
 def check_auth(u, p):
-    return u == ADMIN_USER and p == ADMIN_PASS
+    # Constant-time, like the worker and payout tokens.
+    def _same(a, b):
+        return secrets.compare_digest(str(a or '').encode('utf-8', 'replace'),
+                                      str(b or '').encode('utf-8', 'replace'))
+    return _same(u, ADMIN_USER) & _same(p, ADMIN_PASS)
 
 def authenticate():
     return Response(
@@ -1445,7 +1467,10 @@ def requires_worker_auth(f):
             if REQUIRE_WORKER_TOKEN:
                 return jsonify({"status": "error", "message": "Worker token required"}), 401
             return f(*args, **kwargs)
-        if not secrets.compare_digest(str(token), str(WORKER_SECRET)):
+        # As bytes: compare_digest raises on a str with non-ASCII characters,
+        # which made any such token an unauthenticated 500.
+        if not secrets.compare_digest(str(token).encode('utf-8', 'replace'),
+                                      str(WORKER_SECRET).encode('utf-8', 'replace')):
             return jsonify({"status": "error", "message": "Unauthorized Worker"}), 401
         return f(*args, **kwargs)
     return decorated
@@ -1838,17 +1863,23 @@ def _restore_completed_chunks(c, job_id, ranges, has_track, now):
             restored += c.rowcount
     return restored
 
-def _requeue_job_whole(conn, job_id, reason, penalize=True, disable_chunking=True):
+def _requeue_job_whole(conn, job_id, reason, penalize=True, disable_chunking=True, only_if_assembling=False):
     """Chunking gave up on this job: drop chunk state and put it back in the queue.
 
     penalize:        count this as a failure (encode/verify problems). Off for
                      no-fault paths like 'no workers were online'.
     disable_chunking: set chunkable=0 so the job is encoded whole next time.
-                     Off when chunking itself wasn't at fault."""
+                     Off when chunking itself wasn't at fault.
+    only_if_assembling: for the assembly's own failure paths. Assembly runs for
+                     a long time without the lock; if the job was meanwhile
+                     completed (by another assembly of it), reset or re-claimed
+                     whole, it is no longer the assembly's to requeue."""
     c = conn.cursor()
-    c.execute("SELECT COALESCE(fail_count, 0) FROM jobs WHERE id=?", (job_id,))
+    c.execute("SELECT COALESCE(fail_count, 0), status, COALESCE(chunked, 0) FROM jobs WHERE id=?", (job_id,))
     row = c.fetchone()
     if row is None:
+        return
+    if only_if_assembling and not (row[1] == 'processing' and row[2] == 1):
         return
     new_fc = row[0] + (1 if penalize else 0)
     new_status = 'permanently_failed' if new_fc >= 5 else 'queued'
@@ -2603,6 +2634,26 @@ def _assign_pending_chunk(worker_id, folder_filter, max_size_mb, video_only=Fals
         finally:
             conn.close()
 
+def _video_stream_duration(filepath):
+    """Length in seconds of a file's video track (not of the whole file), or
+    None when it cannot be read."""
+    try:
+        res = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                              '-show_entries', 'packet=pts_time,duration_time', '-of', 'csv=p=0', filepath],
+                             capture_output=True, text=True, timeout=300)
+        last = 0.0
+        for line in (res.stdout or '').splitlines():
+            parts = line.strip().strip(',').split(',')
+            try:
+                end = float(parts[0]) + (float(parts[1]) if len(parts) > 1 and parts[1] not in ('', 'N/A') else 0.0)
+            except (ValueError, IndexError):
+                continue
+            if end > last:
+                last = end
+        return last or None
+    except Exception:
+        return None
+
 def _json_body():
     """The request's JSON object, or {} for anything else (no body, or a JSON
     list/number/string, on which .get() would raise and answer 500)."""
@@ -3310,8 +3361,20 @@ def _assemble_job(job_id):
                 _vm_meta, jrow['source_duration_sec'], audio_chunk['uploaded_path'])
 
         cdir = _chunk_dir(job_id)
-        list_path = os.path.join(cdir, "concat_list.txt")
-        out_tmp = os.path.join(cdir, "assembled.mp4")
+        # Names of this attempt only. After a reload, the new manager process
+        # starts assembling a finished job while the old process may still be
+        # at it; with shared names both wrote the same assembled.mp4, and the
+        # result passed every check while its video was damaged.
+        _attempt = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        list_path = os.path.join(cdir, f"concat_list.{_attempt}.txt")
+        out_tmp = os.path.join(cdir, f"assembled.{_attempt}.mp4")
+        try:
+            for _old in os.listdir(cdir):         # left by attempts that were killed
+                if _old.startswith(("assembled.", "concat_list.")) and \
+                        time.time() - os.path.getmtime(os.path.join(cdir, _old)) > 2 * 3600:
+                    os.remove(os.path.join(cdir, _old))
+        except OSError:
+            pass
         with open(list_path, 'w', encoding='utf-8') as f:
             for r in video_chunks:
                 # Paths are manager-generated (safe charset), so no quote escaping needed
@@ -3366,13 +3429,26 @@ def _assemble_job(job_id):
         final_probe = _probe_media(out_tmp)
         if src_dur and final_probe and abs(final_probe['duration'] - src_dur) > 2.0:
             warn = f"CHUNK ASSEMBLY DRIFT ({final_probe['duration']:.1f}s vs source {src_dur:.1f}s)"
+        # The file's duration is that of its longest track, normally the audio,
+        # which is encoded in one piece. A video chunk that came out short
+        # (each may be off by a few seconds and still pass its own check)
+        # shows only in the video track: everything after it plays early.
+        _vdur = _video_stream_duration(out_tmp)
+        if src_dur and _vdur and src_dur - _vdur > 2.0:
+            _vw = f"VIDEO SHORTER THAN SOURCE ({_vdur:.1f}s vs {src_dur:.1f}s): picture and sound may drift"
+            warn = f"{warn} | {_vw}" if warn else _vw
 
         new_filename = os.path.splitext(job_id)[0] + ".mp4"
         save_path = os.path.abspath(os.path.join(COMPLETED_DIRECTORY, new_filename))
         if not save_path.startswith(os.path.abspath(COMPLETED_DIRECTORY) + os.sep):
             raise RuntimeError("path traversal blocked")
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        shutil.move(out_tmp, save_path)
+        # Next to its final place first, under a name of its own: the final
+        # name is only touched once the job is known to still be ours. (It used
+        # to be overwritten first and deleted when the job had been taken,
+        # which could remove a finished file that someone else had put there.)
+        part_path = f"{save_path}.{_attempt}.part"
+        shutil.move(out_tmp, part_path)
 
         workers = sorted({r['worker_id'] for r in rows if r['worker_id'] and r['worker_id'] != '(from chunks)'})
         with db_lock:
@@ -3390,9 +3466,10 @@ def _assemble_job(job_id):
                     conn.commit()
                     log_event("WARN", "Assembled file discarded: job was reset/taken during assembly.", job_id)
                     try:
-                        if os.path.exists(save_path): os.remove(save_path)
+                        if os.path.exists(part_path): os.remove(part_path)
                     except Exception: pass
                     return
+                os.replace(part_path, save_path)
                 if warn:
                     conn.execute("UPDATE jobs SET warnings = COALESCE(warnings || ' | ', '') || ? WHERE id=?",
                                  (warn, job_id))
@@ -3439,7 +3516,7 @@ def _assemble_job(job_id):
             with db_lock:
                 conn = db_handler.get_connection()
                 try:
-                    _requeue_job_whole(conn, job_id, f"assembly interrupted {n}x")
+                    _requeue_job_whole(conn, job_id, f"assembly interrupted {n}x", only_if_assembling=True)
                     conn.commit()
                 finally:
                     conn.close()
@@ -3455,7 +3532,7 @@ def _assemble_job(job_id):
         with db_lock:
             conn = db_handler.get_connection()
             try:
-                _requeue_job_whole(conn, job_id, f"assembly failed: {e}")
+                _requeue_job_whole(conn, job_id, f"assembly failed: {e}", only_if_assembling=True)
                 conn.commit()
             finally:
                 conn.close()
