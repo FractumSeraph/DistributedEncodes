@@ -213,7 +213,7 @@ except ImportError as _e:
 DEFAULT_MANAGER_URL = "https://encode.fractumseraph.net/"
 DEFAULT_USERNAME = "Anonymous"
 DEFAULT_WORKERNAME = f"Node-{int(time.time())}"
-WORKER_VERSION = "3.20.1"
+WORKER_VERSION = "3.20.2"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
@@ -5626,6 +5626,19 @@ def run_worker(args):
                 print(f"[*] Configuration saved to {config_file}")
             except:
                 print("[!] Failed to save configuration file.")
+
+    # Remember a name given on the command line too (the install one-liners
+    # ask for it once and pass it as flags). It used to be saved only when the
+    # worker itself asked, so every re-run of the one-liner asked again.
+    if (args.username != DEFAULT_USERNAME and args.workername != DEFAULT_WORKERNAME
+            and (saved_config.get('username') != args.username
+                 or saved_config.get('workername') != args.workername)):
+        try:
+            saved_config = dict(saved_config, username=args.username, workername=args.workername)
+            with open(config_file, 'w') as f:
+                json.dump(saved_config, f, indent=4)
+        except Exception:
+            pass
 
     # Persist a newly provided wallet address (like username/workername) so
     # future runs don't need the flag.
