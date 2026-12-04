@@ -571,7 +571,7 @@ python3 find_silent.py --requeue    # also re-encode the defective ones
 ```
 | Listed as | Meaning | Re-queued by |
 |---|---|---|
-| **DEFECTIVE** | No audio although the source has it, the video muxed twice, or the file is more than 3 seconds longer than its source (a stopped and resumed whole-file encode from a worker before 3.21.0). | `--requeue` |
+| **DEFECTIVE** | No picture, no audio although the source has it, the video muxed twice, or the file is more than 3 seconds longer than its source (a stopped and resumed whole-file encode from a worker before 3.21.0). | `--requeue` |
 | **SUBTITLES MISSING** | No subtitles although the source has text subtitles (lost by a resumed encode before 3.21.0, or dropped after a muxer error). | `--requeue --include-subtitles` |
 | **LENGTH MISMATCH** | Picture and sound differ by more than 3 seconds. This can be a short video chunk, but also a source whose sound outlasts its picture, so check one by hand first. | `--requeue --include-mismatch` |
 | **UNKNOWN** | Silent, and the source is not known to have audio (a silent film, or an old job). | `--requeue --include-unknown` |
