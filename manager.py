@@ -5616,9 +5616,35 @@ def api_earnings():
             c.execute("SELECT id, timestamp, wallet, worker_id, job_id, kind, chunk_index, minutes, paid "
                       "FROM earnings ORDER BY id DESC LIMIT ?", (limit,))
             recent = [dict(r) for r in c.fetchall()]
+            # ?by=machine: totals per machine over the whole ledger (a
+            # machine's job slots, 'name-Box-1' .. 'name-Box-4', counted
+            # together), optionally only those whose name contains ?q=text.
+            machines = None
+            if request.args.get('by') == 'machine':
+                q = (request.args.get('q') or '').lower()
+                agg = {}
+                for wid, minutes, uploads, jobs, first, last in c.execute(
+                        "SELECT worker_id, SUM(minutes), COUNT(*), COUNT(DISTINCT job_id), "
+                        "MIN(timestamp), MAX(timestamp) FROM earnings WHERE worker_id IS NOT NULL GROUP BY worker_id"):
+                    name = _machine_of(wid)
+                    if q and q not in name.lower():
+                        continue
+                    m = agg.setdefault(name, {"machine": name, "total_minutes": 0.0, "uploads": 0, "slots": 0,
+                                              "first_upload": str(first), "last_upload": str(last)})
+                    m["total_minutes"] += minutes or 0
+                    m["uploads"] += uploads
+                    m["slots"] += 1
+                    m["first_upload"] = min(m["first_upload"], str(first))
+                    m["last_upload"] = max(m["last_upload"], str(last))
+                machines = sorted(agg.values(), key=lambda m: -m["total_minutes"])
+                for m in machines:
+                    m["total_minutes"] = round(m["total_minutes"], 2)
         finally:
             conn.close()
-    return jsonify({"wallets": wallets, "recent": recent})
+    out = {"wallets": wallets, "recent": recent}
+    if machines is not None:
+        out["machines"] = machines
+    return jsonify(out)
 
 # ==============================================================================
 # FRACTUMCOIN PAYOUTS
