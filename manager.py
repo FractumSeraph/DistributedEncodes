@@ -347,6 +347,61 @@ class DatabaseHandler:
                 print("[!] DB Mode: RAM requested but not supported on this OS/Config. Falling back to DISK.")
                 self.mode = 'disk'
 
+    def _inspect(self, path):
+        """(job rows or None, healthy) for a database file. healthy is False
+        when the file exists but cannot be read as a database or fails
+        SQLite's quick_check. A missing or empty file is (None, True)."""
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                return None, True
+            conn = self._open_readonly(path)
+            try:
+                res = conn.execute("PRAGMA quick_check").fetchone()
+                if not res or res[0] != 'ok':
+                    return self._count_jobs(conn), False
+                return self._count_jobs(conn), True
+            finally:
+                conn.close()
+        except Exception:
+            return None, False
+
+    def _copy_database(self, src_path, dst_path):
+        """Copy a database THROUGH SQLite (the backup API) to a temporary name
+        and move it into place. Never a raw file copy: the disk copy is a
+        WAL-mode database whose newest pages can still be in its -wal (when
+        the manager stopped while a sync was being checkpointed, the main
+        file alone is half old, half new), and a raw copy in place also pulled
+        the file out from under a manager process that was still serving.
+        Returns the number of jobs in the copy (None: no jobs table)."""
+        tmp = dst_path + '.load'
+        for stale in (tmp, tmp + '-wal', tmp + '-shm'):
+            if os.path.exists(stale): os.remove(stale)
+        src = self._open_readonly(src_path)
+        try:
+            dst = sqlite3.connect(tmp)
+            try:
+                with dst:
+                    src.backup(dst)
+                res = dst.execute("PRAGMA quick_check").fetchone()
+                if not res or res[0] != 'ok':
+                    raise RuntimeError(f"the copy fails its integrity check ({res[0] if res else 'no answer'})")
+                jobs = self._count_jobs(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        for side in (tmp + '-wal', tmp + '-shm'):
+            if os.path.exists(side): os.remove(side)
+        # Sidecars of the database being replaced belong to it, and must not
+        # be replayed against the new file.
+        for side in (dst_path + '-wal', dst_path + '-shm'):
+            try:
+                if os.path.exists(side): os.remove(side)
+            except OSError as e:
+                print(f"[!] Could not remove stale sidecar {side}: {e}")
+        os.replace(tmp, dst_path)
+        return jobs
+
     def _load_to_ram(self):
         """Load the DB into RAM at startup.
 
@@ -355,6 +410,12 @@ class DatabaseHandler:
         sync only runs every 60s). Blindly copying disk->ram would roll back up
         to a minute of completed jobs and earnings. So: if the surviving RAM
         file is newer, recover it to disk first instead of overwriting it.
+
+        The same care in the other direction: a surviving, healthy RAM copy is
+        never replaced by a disk copy that is missing, empty, damaged or holds
+        far fewer jobs. (A disk file that is merely newer still wins: that is
+        how a restored backup is loaded. To load a disk copy the manager
+        refuses here, delete the RAM copy in /dev/shm first.)
         """
         with db_lock:
             # Ensure disk file exists to copy
@@ -365,32 +426,55 @@ class DatabaseHandler:
             # main file — after an unclean shutdown the RAM .db's mtime can look
             # stale while its -wal holds minutes of newer work. Consider both.
             ram_wal = self.ram_path + '-wal'
+            ram_exists = os.path.exists(self.ram_path)
             ram_mtime = 0.0
-            if os.path.exists(self.ram_path):
+            if ram_exists:
                 ram_mtime = os.path.getmtime(self.ram_path)
                 if os.path.exists(ram_wal):
                     ram_mtime = max(ram_mtime, os.path.getmtime(ram_wal))
+            ram_jobs, ram_healthy = self._inspect(self.ram_path) if ram_exists else (None, True)
+            disk_jobs, disk_healthy = self._inspect(self.disk_path)
+            ram_usable = ram_exists and ram_healthy and ram_jobs is not None
 
-            ram_is_newer = ram_mtime > os.path.getmtime(self.disk_path) + 1
-            if ram_is_newer:
-                problem = self._copy_problem(self.ram_path, self.disk_path)
+            keep_ram = None        # why the surviving RAM copy is the one to use
+            if ram_usable and DB_SHRINK_GUARD:
+                if disk_jobs is None:
+                    keep_ram = "the disk copy is missing or has no jobs table"
+                elif not disk_healthy:
+                    keep_ram = "the disk copy is damaged"
+                elif self._shrink_problem(disk_jobs, ram_jobs):
+                    keep_ram = f"the disk copy holds {disk_jobs} jobs, the RAM copy {ram_jobs}"
+            if keep_ram is None and ram_exists and ram_mtime > os.path.getmtime(self.disk_path):
+                problem = None
+                if not ram_healthy:
+                    problem = "it is damaged"
+                elif DB_SHRINK_GUARD:
+                    problem = self._shrink_problem(ram_jobs, disk_jobs)
                 if problem:
                     # Newer, but wiped: recovering it would destroy the disk
                     # copy. Keep it aside for inspection and load from disk.
                     print(f"[!!!] DB Mode: surviving RAM copy is newer than disk but looks wiped — {problem}. "
                           "Ignoring it and loading the disk copy.")
                     self._set_aside(self.ram_path)
-                    ram_is_newer = False
-            if ram_is_newer:
-                print("[!] DB Mode: surviving RAM copy is newer than disk — recovering it to disk.")
+                else:
+                    keep_ram = "it is newer than the disk copy"
+
+            if keep_ram:
+                print(f"[!] DB Mode: keeping the surviving RAM copy ({keep_ram}) and writing it to disk.")
                 try:
-                    # Opening the RAM DB replays its -wal, so the backup below
-                    # captures those newest commits too.
-                    src = sqlite3.connect(self.ram_path)
-                    dst = sqlite3.connect(self.disk_path)
-                    with dst:
-                        src.backup(dst)
-                    dst.close(); src.close()
+                    if disk_jobs is None or not disk_healthy:
+                        # Nothing usable to write into: replace the file.
+                        self._copy_database(self.ram_path, self.disk_path)
+                    else:
+                        # Opening the RAM DB replays its -wal, so the backup below
+                        # captures those newest commits too.
+                        src = self._open_readonly(self.ram_path)
+                        dst = sqlite3.connect(self.disk_path)
+                        try:
+                            with dst:
+                                src.backup(dst)
+                        finally:
+                            dst.close(); src.close()
                 except Exception as e:
                     print(f"[!] RAM->disk recovery failed ({e}); keeping RAM copy as-is.")
                 # RAM copy is already the freshest; leave it in place.
@@ -400,15 +484,24 @@ class DatabaseHandler:
                     pass
                 return
 
-            # Copy to RAM. Any stale WAL sidecars from a previous run MUST go
-            # first: SQLite would replay old -wal frames against the replaced
-            # database file — a documented corruption vector.
-            for _side in (ram_wal, self.ram_path + '-shm'):
-                try:
-                    if os.path.exists(_side): os.remove(_side)
-                except OSError as e:
-                    print(f"[!] Could not remove stale sidecar {_side}: {e}")
-            shutil.copy2(self.disk_path, self.ram_path)
+            # Disk -> RAM.
+            try:
+                self._copy_database(self.disk_path, self.ram_path)
+            except Exception as e:
+                if ram_usable:
+                    print(f"[!!!] DB Mode: the disk copy could not be loaded ({e}); "
+                          "keeping the surviving RAM copy instead.")
+                else:
+                    # Last resort, as before: the manager then starts and says
+                    # loudly what is wrong, instead of not starting at all.
+                    print(f"[!!!] DB Mode: the disk copy could not be read as a database ({e}). "
+                          f"Copying it as it is; restore a backup from {DB_BACKUP_DIR}/ if requests fail.")
+                    for _side in (ram_wal, self.ram_path + '-shm'):
+                        try:
+                            if os.path.exists(_side): os.remove(_side)
+                        except OSError:
+                            pass
+                    shutil.copy2(self.disk_path, self.ram_path)
 
             # Set permissions
             try:

@@ -325,6 +325,120 @@ class Guard(Base):
         self.assertIn('NOT overwritten', lines[0])
 
 
+class Startup(Base):
+    """Loading at start-up: a good RAM copy is never replaced by a disk copy
+    that is missing, empty, damaged or half-written, and the disk copy is read
+    through SQLite, not copied as a raw file."""
+
+    def newer_disk(self):
+        t = time.time() + 5
+        os.utime(self.disk, (t, t))
+
+    def test_missing_disk_file_does_not_wipe_the_ram_copy(self):
+        make_db(self.disk, 500)
+        self.start()
+        os.remove(self.disk)
+        for side in (self.disk + '-wal', self.disk + '-shm'):
+            if os.path.exists(side): os.remove(side)
+        self.start()
+        self.assertEqual(count(self.ram), 500)
+        self.assertEqual(count(self.disk), 500)
+
+    def test_empty_newer_disk_file_does_not_wipe_the_ram_copy(self):
+        make_db(self.disk, 500)
+        self.start()
+        open(self.disk, 'w').close()
+        self.newer_disk()
+        self.start()
+        self.assertEqual(count(self.ram), 500)
+        self.assertEqual(count(self.disk), 500)
+
+    def test_disk_copy_with_far_fewer_jobs_does_not_replace_the_ram_copy(self):
+        make_db(self.disk, 500)
+        self.start()
+        os.remove(self.disk)
+        make_db(self.disk, 10)
+        self.newer_disk()
+        self.start()
+        self.assertEqual(count(self.ram), 500)
+
+    def test_damaged_disk_copy_does_not_replace_the_ram_copy(self):
+        make_db(self.disk, 500)
+        self.start()
+        with open(self.disk, 'r+b') as fh:
+            fh.seek(4096)
+            fh.write(b'\xff' * 8192)
+        self.newer_disk()
+        self.start()
+        self.assertEqual(count(self.ram), 500)
+        self.assertEqual(count(self.disk), 500)       # and the disk copy was repaired from it
+
+    def test_commit_right_after_a_sync_survives_a_restart(self):
+        make_db(self.disk, 500)
+        handler = self.start()
+        self.assertTrue(handler.sync_to_disk())
+        time.sleep(0.05)
+        conn = handler.get_connection()
+        conn.execute("INSERT INTO jobs VALUES ('Late/late.mkv', 'completed')")
+        conn.commit()
+        conn.close()
+        self.start()                                   # the restart that follows a sync at once
+        self.assertEqual(count(self.ram), 501)
+        self.assertEqual(count(self.disk), 501)
+
+    def test_a_restored_backup_is_loaded(self):
+        make_db(self.disk, 500)
+        self.start()
+        os.remove(self.disk)
+        make_db(self.disk, 480)                        # an older backup put in place by hand
+        conn = sqlite3.connect(self.disk)
+        conn.execute("INSERT INTO jobs VALUES ('Restored/marker.mkv', 'queued')")
+        conn.commit(); conn.close()
+        self.newer_disk()
+        self.start()
+        self.assertEqual(count(self.ram), 481)
+
+    def test_damaged_newer_ram_copy_is_set_aside(self):
+        make_db(self.disk, 500)
+        self.start()
+        with open(self.ram, 'r+b') as fh:
+            fh.seek(4096)
+            fh.write(b'\xff' * 8192)
+        self.age_disk()
+        self.start()
+        self.assertEqual(count(self.ram), 500)
+        self.assertEqual(count(self.disk), 500)
+
+    def test_pages_still_in_the_disk_wal_are_loaded(self):
+        # The state a manager leaves when it stops while a sync is being
+        # checkpointed: the newest pages are in the -wal, not in the main file.
+        work = os.path.join(self.tmp, 'work.db')
+        make_db(work, 500)
+        conn = sqlite3.connect(work)
+        conn.execute('PRAGMA wal_autocheckpoint=0')
+        conn.executemany('INSERT INTO jobs VALUES (?, ?)', [('Wal %d' % n, 'queued') for n in range(300)])
+        conn.commit()
+        shutil.copy(work, self.disk)                   # taken while the connection is open:
+        shutil.copy(work + '-wal', self.disk + '-wal')  # nothing has been checkpointed
+        conn.close()
+        self.assertGreater(os.path.getsize(self.disk + '-wal'), 0)
+        self.start()
+        self.assertEqual(count(self.ram), 800)
+
+    def test_loading_does_not_break_a_connection_that_is_open(self):
+        make_db(self.disk, 500)
+        handler = self.start()
+        old = handler.get_connection()                 # a manager process that is still serving
+        self.assertEqual(old.execute('SELECT COUNT(*) FROM jobs').fetchone()[0], 500)
+        self.newer_disk()
+        self.start()                                   # the reloaded process loads the disk copy
+        self.assertEqual(old.execute('SELECT COUNT(*) FROM jobs').fetchone()[0], 500)
+        old.close()
+        fresh = handler.get_connection()
+        self.assertEqual(fresh.execute('SELECT COUNT(*) FROM jobs').fetchone()[0], 500)
+        fresh.close()
+
+
 class Backups(Base):
     """Backups are checked before they count, and kept in tiers."""
 
