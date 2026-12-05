@@ -604,6 +604,16 @@ python3 find_watermarked.py --match x264-OFT --requeue --limit 50
   again, for WATERMARKED files only, the oldest worker versions first, at most
   `--limit` of them. Nothing is changed without it.
 
+### Re-encoding films that already have a usable output
+The admin action `requeue_back` (`POST /api/admin_action` with
+`{"job_id": ..., "action": "requeue_back"}`) queues a finished job again but
+- hands it out only after every other queued job, so re-encodes do not delay
+  new films, and
+- keeps the current output: the file is moved (renamed, never copied) to
+  `replaced_media/` next to the completed folder, or to `_replaced/` inside it
+  when that would be on another disk (`REPLACED_DIRECTORY` in `config.py`
+  overrides the first place). Delete it yourself once the new encode is there.
+
 ### Running the checks without a shell on the server
 The two report-only checks can be started and read through the admin API
 (admin login required), for an admin who cannot log in to the server:

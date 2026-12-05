@@ -166,7 +166,8 @@ def main():
     jobs = load_jobs()
 
     files = []
-    for folder, _dirs, names in os.walk(root):
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d != '_replaced']     # old outputs set aside by the manager
         files += [os.path.join(folder, n) for n in names if n.lower().endswith('.mp4')]
     files.sort()
     print(f"[*] Checking {len(files)} file(s) under {root} ...\n")

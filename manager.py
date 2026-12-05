@@ -52,6 +52,11 @@ try:
     )
     
     try:
+        from config import REPLACED_DIRECTORY
+    except ImportError:
+        REPLACED_DIRECTORY = None      # see _set_aside_output
+
+    try:
         from config import WORKER_SECRET
     except ImportError:
         print("[!] WARNING: WORKER_SECRET not found. Using unsafe default.")
@@ -1576,6 +1581,31 @@ def _chunk_dir(job_id):
     tag = hashlib.md5(job_id.encode('utf-8', 'replace')).hexdigest()[:10]
     return os.path.join(CHUNK_STORE_DIR, f"{safe}_{tag}")
 
+def _set_aside_output(job_id):
+    """Move a job's finished file out of the way without deleting it.
+    Returns (where it went or None, error text or None); (None, None) when
+    there is no file. The file is only ever renamed, never copied: first into
+    REPLACED_DIRECTORY (config; default 'replaced_media' next to the completed
+    folder), and when that is on another disk, into '_replaced' inside the
+    completed folder, which is always on the same one."""
+    src = _completed_path(job_id)
+    if not src or not os.path.isfile(src):
+        return None, None
+    root = os.path.abspath(COMPLETED_DIRECTORY)
+    rel = os.path.relpath(src, root)
+    outside = os.path.abspath(REPLACED_DIRECTORY or os.path.join(os.path.dirname(root), 'replaced_media'))
+    last_err = None
+    for base in (outside, os.path.join(root, '_replaced')):
+        dst = os.path.join(base, rel)
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.replace(src, dst)
+            return dst, None
+        except OSError as e:
+            last_err = str(e)
+    return None, last_err
+
+
 def _get_or_probe_source_duration(job_id, source_type, source_url, cached_dur):
     """Return the source video's duration in seconds, using the stored value if
     present, otherwise probing the source once and caching it on the job row.
@@ -2381,7 +2411,7 @@ def _claim_job_for_split(folder_filter, max_size_mb, worker_id=None):
             # Prefer remote sources first, mirroring /get_job's search order
             sql = ("SELECT id, filename, file_size, source_type, source_url, content_profile "
                    f"FROM jobs WHERE {' AND '.join(query_parts)} "
-                   "ORDER BY CASE WHEN source_type='remote' THEN 0 ELSE 1 END, id ASC LIMIT 1")
+                   "ORDER BY COALESCE(queue_later,0), CASE WHEN source_type='remote' THEN 0 ELSE 1 END, id ASC LIMIT 1")
             c = conn.cursor()
             c.execute(sql, tuple(params))
             row = c.fetchone()
@@ -3969,6 +3999,10 @@ def init_db():
         except sqlite3.OperationalError: pass
         try: cursor.execute("ALTER TABLE jobs ADD COLUMN warnings TEXT")
         except sqlite3.OperationalError: pass
+        # 1 = handed out only after every other queued job (re-encodes of
+        # films that already have a usable output must not delay new films).
+        try: cursor.execute("ALTER TABLE jobs ADD COLUMN queue_later INTEGER DEFAULT 0")
+        except sqlite3.OperationalError: pass
         # [ADDED] Live Action Profile Column
         try: cursor.execute("ALTER TABLE jobs ADD COLUMN content_profile TEXT DEFAULT 'standard'")
         except sqlite3.OperationalError: pass
@@ -4631,7 +4665,7 @@ def get_job():
                             _qp = query_parts + ([f"id NOT IN ({','.join('?' * len(_skip))})"] if _skip else [])
                             sql = (f"SELECT id, filename, file_size, source_type, source_url, content_profile, source_hash, stream_meta "
                                    f"FROM jobs WHERE {' AND '.join(_qp)} "
-                                   f"ORDER BY CASE WHEN COALESCE(chunkable,1)=0 THEN 0 ELSE 1 END, id ASC LIMIT 1")
+                                   f"ORDER BY COALESCE(queue_later,0), CASE WHEN COALESCE(chunkable,1)=0 THEN 0 ELSE 1 END, id ASC LIMIT 1")
                             c.execute(sql, tuple(params + _skip)); row = c.fetchone()
                             if row is None or source_type != 'local' or _local_source_present(row['id']):
                                 break
@@ -6043,7 +6077,7 @@ def api_stats():
             c.execute("SELECT id, filename, file_size FROM jobs "
                       "WHERE status='queued' AND COALESCE(fail_count,0) < 5 "
                       "  AND COALESCE(chunkable,1)=1 "
-                      "ORDER BY CASE WHEN source_type='remote' THEN 0 ELSE 1 END, id ASC LIMIT 50")
+                      "ORDER BY COALESCE(queue_later,0), CASE WHEN source_type='remote' THEN 0 ELSE 1 END, id ASC LIMIT 50")
             queue_items = [dict(r) for r in c.fetchall()]
 
             # Queued, but invisible to the chunk assigner: only a whole-file
@@ -6501,6 +6535,7 @@ def admin_action():
     log_event("WARN", f"Admin performed '{action}' on job", job_id)
     post_commit_logs = []
     purged = None
+    moved_to = _move_err = None
 
     with db_lock:
         conn = db_handler.get_connection(); c = conn.cursor()
@@ -6519,7 +6554,7 @@ def admin_action():
                 # warnings=NULL: the warnings describe the encode that is being
                 # replaced ("GPU USED", an assembly drift). Left in place they
                 # stayed on the job after a clean re-encode.
-                c.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, fail_count=0, chunked=0, chunkable=NULL, started_at=NULL, warnings=NULL, last_updated=? WHERE id=?", (datetime.now(), job_id))
+                c.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, fail_count=0, chunked=0, chunkable=NULL, started_at=NULL, warnings=NULL, queue_later=0, last_updated=? WHERE id=?", (datetime.now(), job_id))
             elif action == 'retry_purge':
                 # Retry, but DELETE the finished encode first. For outputs that
                 # passed verification yet are defective (e.g. the worker-3.0.26
@@ -6539,7 +6574,22 @@ def admin_action():
                 _remove_chunk_dir_async(job_id)
                 c.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, fail_count=0, "
                           "chunked=0, chunkable=NULL, started_at=NULL, chunk_stall_count=0, "
-                          "warnings=NULL, last_updated=? WHERE id=?", (datetime.now(), job_id))
+                          "warnings=NULL, queue_later=0, last_updated=? WHERE id=?", (datetime.now(), job_id))
+                purged = (c.rowcount == 1)
+            elif action == 'requeue_back':
+                # Encode again, but only after everything else in the queue,
+                # and keep the current output: it is moved to the holding
+                # folder (see _set_aside_output), not deleted, so the film
+                # stays available and the old and new files cannot be mixed up.
+                moved_to, _move_err = _set_aside_output(job_id)
+                if _move_err:
+                    post_commit_logs.append(f"Could not move the old output of {job_id} aside: {_move_err}")
+                c.execute("DELETE FROM chunks WHERE job_id = ?", (job_id,))
+                _void_provisional_chunk_credit(c, job_id)
+                _remove_chunk_dir_async(job_id)
+                c.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, fail_count=0, "
+                          "chunked=0, chunkable=NULL, started_at=NULL, chunk_stall_count=0, "
+                          "warnings=NULL, queue_later=1, last_updated=? WHERE id=?", (datetime.now(), job_id))
                 purged = (c.rowcount == 1)
             elif action == 'retry_all_failed':
                 c.execute("DELETE FROM chunks WHERE job_id IN (SELECT id FROM jobs WHERE status IN ('failed', 'permanently_failed'))")
@@ -6592,7 +6642,7 @@ def admin_action():
         log_event("WARN", _msg)
 
     # A retry by the admin gives every machine a fresh start on that job.
-    if action in ('retry', 'retry_purge') and job_id:
+    if action in ('retry', 'retry_purge', 'requeue_back') and job_id:
         _clear_job_exclusions(job_id)
     elif action == 'retry_all_failed':
         _clear_job_exclusions(None)
@@ -6609,7 +6659,12 @@ def admin_action():
     if purged is not None:
         # Report whether the job row actually changed, so bulk callers can
         # tell a real requeue from a no-op on an unknown/stale job id.
-        return jsonify({"status": "ok", "requeued": purged})
+        out = {"status": "ok", "requeued": purged}
+        if action == 'requeue_back':
+            out["moved_to"] = moved_to
+            if _move_err:
+                out["move_error"] = _move_err
+        return jsonify(out)
     return jsonify({"status": "ok"})
 
 # --- Maintenance checks started from the admin API --------------------------------

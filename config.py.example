@@ -85,6 +85,11 @@ SOURCE_DIRECTORY = "./source_media"
 
 # Folder where finished encodes will be saved
 COMPLETED_DIRECTORY = "./completed_media"
+# Where the admin action "requeue_back" puts a job's old output while the job
+# waits to be encoded again (the file is renamed, never copied). Optional: the
+# default is a folder "replaced_media" next to COMPLETED_DIRECTORY, or
+# "_replaced" inside it when that would be on another disk.
+# REPLACED_DIRECTORY = "./replaced_media"
 
 # Remote HTTP Source (Optional)
 # If set, the manager will scan this URL for mp4/mkv files.
