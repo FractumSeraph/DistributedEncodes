@@ -460,7 +460,8 @@ def main():
     jobs = load_jobs(config)
 
     files, chunked, no_job = [], 0, 0
-    for folder, _dirs, names in os.walk(root):
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d != '_replaced']     # old outputs set aside by the manager
         for name in names:
             if not name.lower().endswith('.mp4'):
                 continue
