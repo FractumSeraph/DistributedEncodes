@@ -6612,6 +6612,108 @@ def admin_action():
         return jsonify({"status": "ok", "requeued": purged})
     return jsonify({"status": "ok"})
 
+# --- Maintenance checks started from the admin API --------------------------------
+# The report-only utility scripts next to the manager (they read the finished
+# files and the database, and change nothing) can be started and read through
+# the admin API, for an admin who has no shell on the server. Only the scripts
+# and options listed here can be run; re-queueing stays a separate admin action.
+_MAINT_TASKS = {
+    'watermarks': {'script': 'find_watermarked.py', 'match': True},
+    'defects':    {'script': 'find_silent.py',      'match': False},
+}
+_MAINT_FILES = ('watermarked.csv', 'watermark_scan.json')
+_MAINT_PREVIEWS = 'watermark_previews'
+_maint_lock = threading.Lock()
+_maint_procs = {}        # task -> Popen started by this process
+
+
+def _maint_paths(task):
+    return f"maintenance_{task}.log", f"maintenance_{task}.pid"
+
+
+def _maint_running(task):
+    """Is the task's script running (also one started before a manager restart)?"""
+    proc = _maint_procs.get(task)
+    if proc is not None and proc.poll() is None:
+        return True
+    try:
+        with open(_maint_paths(task)[1]) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", 'rb') as f:
+            return _MAINT_TASKS[task]['script'].encode() in f.read()
+    except (OSError, ValueError):
+        return False
+
+
+@app.route('/api/maintenance', methods=['GET', 'POST'])
+@requires_auth
+def api_maintenance():
+    """GET ?task=name: is it running, and the end of its output.
+    POST {"task": name, "match": text}: start it (report only)."""
+    data = _json_body() if request.method == 'POST' else {}
+    task = str((data.get('task') if request.method == 'POST' else request.args.get('task')) or '')
+    if task not in _MAINT_TASKS:
+        return jsonify({"status": "error", "message": "unknown task", "tasks": sorted(_MAINT_TASKS)}), 400
+    spec = _MAINT_TASKS[task]
+    log_path, pid_path = _maint_paths(task)
+    if request.method == 'POST':
+        if MANAGER_SELFTEST:
+            return jsonify({"status": "error", "message": "not in self-test mode"}), 400
+        if not os.path.isfile(spec['script']):
+            return jsonify({"status": "error", "message": f"{spec['script']} is not next to the manager"}), 400
+        cmd = [sys.executable, spec['script']]
+        match = str(data.get('match') or '')[:200]
+        if spec['match'] and match:
+            cmd += ['--match', match]
+        with _maint_lock:
+            if _maint_running(task):
+                return jsonify({"status": "error", "message": "already running"}), 409
+            try:
+                with open(log_path, 'wb') as log:
+                    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                            stdin=subprocess.DEVNULL, start_new_session=True)
+                with open(pid_path, 'w') as f:
+                    f.write(str(proc.pid))
+            except OSError as e:
+                return jsonify({"status": "error", "message": str(e)}), 500
+            _maint_procs[task] = proc
+        log_event("WARN", f"Admin started the maintenance check '{task}'" + (f" (match '{match}')" if match else ""))
+        return jsonify({"status": "ok", "started": True})
+    tail = ''
+    try:
+        with open(log_path, 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 20000))
+            tail = f.read().decode('utf-8', 'replace')
+    except OSError:
+        size = None
+    proc = _maint_procs.get(task)
+    return jsonify({"status": "ok", "task": task, "running": _maint_running(task),
+                    "exit_code": (proc.poll() if proc is not None else None),
+                    "log_bytes": size, "log_tail": tail,
+                    "log_modified": (datetime.fromtimestamp(os.path.getmtime(log_path)).isoformat(sep=' ', timespec='seconds')
+                                     if size is not None else None)})
+
+
+@app.route('/api/maintenance/file')
+@requires_auth
+def api_maintenance_file():
+    """A result file of a maintenance check: one of _MAINT_FILES, or a picture
+    under the previews folder."""
+    name = request.args.get('name') or ''
+    if name in _MAINT_FILES:
+        path = os.path.abspath(name)
+    else:
+        base = os.path.abspath(_MAINT_PREVIEWS)
+        path = os.path.abspath(os.path.join(base, name))
+        if not name.lower().endswith('.png') or not path.startswith(base + os.sep):
+            abort(404)
+    if not os.path.isfile(path):
+        abort(404)
+    return send_file(path, as_attachment=False)
+
+
 @app.route('/api/wedge_dumps')
 @requires_auth
 def api_wedge_dumps():

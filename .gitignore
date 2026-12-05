@@ -24,3 +24,5 @@ FractumWorker.apk
 watermark_scan.json
 watermarked.csv
 watermark_previews/
+maintenance_*.log
+maintenance_*.pid

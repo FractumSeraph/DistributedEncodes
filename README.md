@@ -604,6 +604,18 @@ python3 find_watermarked.py --match x264-OFT --requeue --limit 50
   again, for WATERMARKED files only, the oldest worker versions first, at most
   `--limit` of them. Nothing is changed without it.
 
+### Running the checks without a shell on the server
+The two report-only checks can be started and read through the admin API
+(admin login required), for an admin who cannot log in to the server:
+```bash
+curl -u admin:PASS -H 'Content-Type: application/json' -d '{"task":"watermarks","match":"x264-OFT"}' https://HOST/api/maintenance
+curl -u admin:PASS 'https://HOST/api/maintenance?task=watermarks'          # running? and the end of the output
+curl -u admin:PASS 'https://HOST/api/maintenance/file?name=watermarked.csv'
+```
+`task` is `watermarks` (`find_watermarked.py`) or `defects` (`find_silent.py`).
+Only these scripts can be started this way, always without `--requeue`, one run
+of each at a time. Re-queueing stays a separate admin action.
+
 ### `update.sh` / `update.ps1`
 Pull the latest code from git on the manager host. `update.sh` then restarts the `distributed-encodes.service` unit (user or system) when the code really changed; `update.ps1` asks you to restart the manager yourself. With the built-in auto-update below neither is needed.
 
