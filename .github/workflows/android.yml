@@ -49,6 +49,18 @@ jobs:
         with:
           python-version: "3.11"
 
+      # Gradle's downloads (plugins, libraries, the Python runtime). Maven
+      # Central sometimes refuses a runner; with this a build only needs it
+      # when a dependency changes.
+      - name: Gradle download cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: android-gradle-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: android-gradle-
+
       - name: Version numbers
         id: ver
         run: |
@@ -99,7 +111,19 @@ jobs:
           FRACTUM_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           [ -n "$FRACTUM_KEYSTORE" ] || unset FRACTUM_KEYSTORE
-          ./gradlew assembleRelease --console=plain --no-daemon
+          # A download that Maven Central or Google refused is tried again;
+          # any other failure (a compile error) ends the build at once.
+          set -o pipefail      # the pipe into tee must not hide Gradle's exit code
+          for attempt in 1 2 3; do
+            if ./gradlew assembleRelease --console=plain --no-daemon 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then
+              break
+            fi
+            if [ "$attempt" = 3 ] || ! grep -qiE "could not resolve|could not GET|could not HEAD|was not found in any of the following sources|status code (429|5[0-9][0-9])|timed? ?out|connection reset" "$RUNNER_TEMP/gradle.log"; then
+              exit 1
+            fi
+            echo "::warning::A download failed (attempt $attempt of 3); trying again in $((attempt * 90)) seconds."
+            sleep $((attempt * 90))
+          done
           cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/FractumWorker.apk"
           SHA=$(sha256sum "$RUNNER_TEMP/FractumWorker.apk" | cut -d' ' -f1)
           printf '{"versionCode": %s, "versionName": "%s", "sha256": "%s", "apk": "%s"}\n' \
