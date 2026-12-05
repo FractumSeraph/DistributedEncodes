@@ -12,7 +12,8 @@ looks at the files. Run from the same directory as config.py:
 
 How it works: the worker drew small white text at 20% opacity in the
 bottom-left corner (drawtext, 12 px, 10 px from the left and bottom edges,
-after scaling to 480 lines; in Arial, or in DejaVu Sans on older workers). For each file the key frames are decoded
+after scaling to 480 lines; in Arial, or in whatever font an older worker's
+machine fell back to: four different ones are known so far). For each file the key frames are decoded
 (only those, so a film takes a few seconds), the bottom-left corner of all of
 them is averaged, and the result is compared with the known shape of the text.
 The moving picture averages out; text that is in every frame does not.
@@ -62,7 +63,7 @@ MATCH_MAYBE, STRENGTH_MAYBE = 0.18, 0.3
 
 # The text as drawtext renders it (white on black, 128x32, zlib + base64), in
 # the fonts found in real encodes: Arial (the font the worker ships), DejaVu
-# Sans (what older workers on Linux drew it with) and a third one.
+# Sans (what older workers on Linux drew it with) and two more.
 _MASKS_B64 = {
     "Arial": (
     "eNrt1X9IE2EYB/DvGjoVnQ6nDm2F4aKyUXkgZpAIQg2KRrkWBEqgkcwwVtRJf4RRmGQEpkhzRAwk02KWh2yGGpElqBHNlJWKOKVu"
@@ -98,6 +99,17 @@ _MASKS_B64 = {
     "8kEi3op9PnsO/AysfwmeNsFNSRkvKycrJC/jgmiswZL4mC+cL+R+KERVuPz+Lcpf7lepdZavCSXcHEbpVSehOQj7X8BdI/5aEVuE"
     "TaMQVaU04aEXu+2Jyqk/pCBNVD+eB+YQ1FFwwPUB3N4m7oky9Lf+qPNQd9mKCzZC5YhxDwntg1Bm1MX24NcokgPCPrPp9aCpVngR"
     "b4a6kkg7I9xTg4bEDrGAhN7eZHgs3p+IOtcXwL+kz9K0+x8+fB8X+eEdW2R9h/zvkyFDhoy/4QeXL+gC"
+    ),
+    # A fourth, monospaced font, also taken from a real encode.
+    "monospaced font": (
+    "eNrtlN1Lk2EYxn9/RNpIWylTw+GBgomQmSCjg8RJAzXKhD61EptppEVYkaGFSvYdppv5ESYpmuRaWx9mM20mbm7TVcM2NfOkPK/3"
+    "fTsLpA2CDnqvgwuu+3nu+7qf532fG2TIkCFDxn+OLMesgZTvC1/9B4JLWN+/Ytm1+nJjckj28U4Vffmay6utD0b/HunMh+7VC17L"
+    "CMn/qHDq8vK8WklYiz2LuWit80L9iPZPX45RuBxYvgcmyK3c0WseGmuma7e0t+2DMwnen5/yxXLho6sJXpp972K5/nbWuz94/9vq"
+    "jrmRM9lLy/NRcHp6jfIwZRu5Uk1FDeF6FM82iLvGoeh44qjCH2Mjun/FupUT7Wzpg5GH4VnJnBI6TMWqR9tBfQ2RC8H7d28bxngx"
+    "+64kKg6JnGmfeW5kIFIKvVCKPClcVFncAE6mRblvkZ5U8MLrOFHXuRzjBVjiwUFDHvwI3r897YGn8VJOkyTKC0SeU1LVgilGCk1I"
+    "bdihpDquk1EmqBJ0a0q/P+AaE/zXCSphBAw6LEqSJmnUwrfg/YuLRM64Kgn9TpE/R9DRxrlKOAmPdKjSw3yEDd6Juo+NIUyZKKZU"
+    "pcI3ThP8xQS1jdjpEsyFlJ6lXgNTIfyAbvG9JDX8akYjcvrEzJ4WuOEOtMJ2+5J9E80+h65rrYE3GDarhxc8B+Gm130EXkl5db7x"
+    "vbd4Yls0Qq1Q72koD7DXm/N3JsnjxH87yXoS5GkuQ4YMGX/AT7B6vzw="
     ),
 }
 MASKS = {name: [float(v) / 255.0 for v in zlib.decompress(base64.b64decode(data))]
