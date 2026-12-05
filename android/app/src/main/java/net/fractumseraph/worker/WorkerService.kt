@@ -110,6 +110,11 @@ class WorkerService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (WorkerApp.pythonFailed) {      // nothing can run; the screen shows why
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         settings.wantRunning = true
         alive = true
         if (!monitoring && !stopRequested) beginMonitoring()

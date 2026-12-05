@@ -45,8 +45,53 @@ class MainActivity : Activity() {
     private var lastSiteFetch = 0L
     private val pct = Regex("""(\d{1,3})%""")
 
+    // The app closed unexpectedly last time (or Python does not start): only
+    // the report is shown, and nothing of the normal screen is set up.
+    private var crashScreen = false
+
+    private fun showCrashScreen(report: String) {
+        crashScreen = true
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val exits = CrashLog.recentExits(this)
+        val body = StringBuilder("The app closed unexpectedly. Please send a screenshot of this page.\n\n")
+            .append(report)
+        if (exits.isNotEmpty()) body.append("\n\nHow the app ended recently (Android's record):\n").append(exits.joinToString("\n"))
+        val text = TextView(this).apply {
+            this.text = body.toString()
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setTextIsSelectable(true)
+        }
+        val update = TextView(this).apply { textSize = 13f; setPadding(0, pad / 2, 0, pad / 2) }
+        val go = Button(this).apply {
+            this.text = "Continue to the app"
+            visibility = if (WorkerApp.pythonFailed) View.GONE else View.VISIBLE
+            setOnClickListener { CrashLog.clear(this@MainActivity); recreate() }
+        }
+        val column = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+            addView(go); addView(update); addView(text)
+        }
+        setContentView(android.widget.ScrollView(this).apply { fitsSystemWindows = true; addView(column) })
+        // A fixed version may already be out: look for it now, and say so.
+        try { Updater.maybeCheck(this, userAsked = true) } catch (_: Throwable) {}
+        val tick = object : Runnable {
+            override fun run() {
+                update.text = Updater.status
+                handler.postDelayed(this, 1000)
+            }
+        }
+        handler.post(tick)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val report = CrashLog.pending(this)
+        if (report != null || WorkerApp.pythonFailed) {
+            showCrashScreen(report ?: "Python could not start.")
+            return
+        }
         setContentView(R.layout.activity_main)
         settings = Settings(this)
         applyFont(findViewById(R.id.content))
@@ -101,6 +146,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (crashScreen) return
         lastSiteFetch = 0L
         // "Wanted running" is remembered across restarts of the app, the
         // service is not (the app was killed or force-stopped). Without this
@@ -112,7 +158,13 @@ class MainActivity : Activity() {
         try { Updater.maybeCheck(this) } catch (_: Exception) {}
     }
 
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
     override fun onPause() {
+        if (crashScreen) { super.onPause(); return }
         handler.removeCallbacks(refresh)
         saveFields()
         super.onPause()
