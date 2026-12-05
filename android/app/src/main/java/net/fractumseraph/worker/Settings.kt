@@ -31,6 +31,10 @@ class Settings(context: Context) {
     var chargingOnly: Boolean
         get() = p.getBoolean("chargingOnly", true)
         set(v) = p.edit().putBoolean("chargingOnly", v).apply()
+    /** Pause at 20 % battery and continue at 60 % (WorkerService). */
+    var batteryGuard: Boolean
+        get() = p.getBoolean("batteryGuard", true)
+        set(v) = p.edit().putBoolean("batteryGuard", v).apply()
     var wifiOnly: Boolean
         get() = p.getBoolean("wifiOnly", true)
         set(v) = p.edit().putBoolean("wifiOnly", v).apply()

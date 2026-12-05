@@ -183,6 +183,10 @@
 
             <CheckBox android:id="@+id/chargingOnly" style="@style/Check" android:text="Only while charging" />
             <CheckBox android:id="@+id/wifiOnly" style="@style/Check" android:text="Only on Wi-Fi (unmetered networks)" />
+            <CheckBox android:id="@+id/batteryGuard" style="@style/Check" android:text="Pause at 20% battery, continue at 60%" />
+            <TextView
+                style="@style/Hint"
+                android:text="Encoding can use more power than a charger delivers. This keeps the device from running empty and switching off." />
 
             <TextView style="@style/Label" android:text="Pause above battery temperature (°C)" />
             <EditText android:id="@+id/maxTemp" style="@style/Field" android:inputType="number" />

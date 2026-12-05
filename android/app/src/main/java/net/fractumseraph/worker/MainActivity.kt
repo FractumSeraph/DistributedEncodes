@@ -73,6 +73,7 @@ class MainActivity : Activity() {
         bindText(R.id.maxTemp, settings.maxTempC.toString()) { settings.maxTempC = it.toIntOrNull() ?: 40 }
         bindCheck(R.id.chargingOnly, settings.chargingOnly) { settings.chargingOnly = it }
         bindCheck(R.id.wifiOnly, settings.wifiOnly) { settings.wifiOnly = it }
+        bindCheck(R.id.batteryGuard, settings.batteryGuard) { settings.batteryGuard = it }
         findViewById<CheckBox>(R.id.autoUpdate).apply {
             isChecked = settings.autoUpdate
             setOnCheckedChangeListener { _, v -> settings.autoUpdate = v }
