@@ -6516,7 +6516,10 @@ def admin_action():
                 # Chunk FILES stay on disk: a retry that gets chunked again
                 # restores previously-completed uploads instead of re-encoding.
                 c.execute("DELETE FROM chunks WHERE job_id = ?", (job_id,))
-                c.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, fail_count=0, chunked=0, chunkable=NULL, started_at=NULL, last_updated=? WHERE id=?", (datetime.now(), job_id))
+                # warnings=NULL: the warnings describe the encode that is being
+                # replaced ("GPU USED", an assembly drift). Left in place they
+                # stayed on the job after a clean re-encode.
+                c.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, fail_count=0, chunked=0, chunkable=NULL, started_at=NULL, warnings=NULL, last_updated=? WHERE id=?", (datetime.now(), job_id))
             elif action == 'retry_purge':
                 # Retry, but DELETE the finished encode first. For outputs that
                 # passed verification yet are defective (e.g. the worker-3.0.26
@@ -6536,11 +6539,11 @@ def admin_action():
                 _remove_chunk_dir_async(job_id)
                 c.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, fail_count=0, "
                           "chunked=0, chunkable=NULL, started_at=NULL, chunk_stall_count=0, "
-                          "last_updated=? WHERE id=?", (datetime.now(), job_id))
+                          "warnings=NULL, last_updated=? WHERE id=?", (datetime.now(), job_id))
                 purged = (c.rowcount == 1)
             elif action == 'retry_all_failed':
                 c.execute("DELETE FROM chunks WHERE job_id IN (SELECT id FROM jobs WHERE status IN ('failed', 'permanently_failed'))")
-                c.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, fail_count=0, chunked=0, chunkable=NULL, started_at=NULL, last_updated=? WHERE status IN ('failed', 'permanently_failed')", (datetime.now(),))
+                c.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, fail_count=0, chunked=0, chunkable=NULL, started_at=NULL, warnings=NULL, last_updated=? WHERE status IN ('failed', 'permanently_failed')", (datetime.now(),))
             elif action == 'recheck_stalled':
                 # Give every whole-file-only job another chance to be split.
                 # Most were demoted by a probe that merely timed out; the truly
