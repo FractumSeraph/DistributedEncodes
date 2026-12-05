@@ -27,8 +27,8 @@ import java.io.File
 /**
  * Keeps the worker going in the background (a foreground service with a
  * notification). The worker (Python, android_worker.py, in this process) runs
- * only while the device is charging, on an unmetered network and cool enough,
- * as configured: until then the service waits, and when a condition stops
+ * only while the device is charging, on an unmetered network, cool enough and
+ * not low on battery, as configured: until then the service waits, and when a condition stops
  * holding it pauses the worker (FFmpeg is frozen). A pause longer than
  * [HAND_BACK_AFTER_MS] hands the work back to the server, so nothing sits
  * half-done for hours; fresh work is taken when the conditions return.
@@ -55,6 +55,11 @@ class WorkerService : Service() {
     private var plugged = false
     private var tempC = 0f
     private var unmetered = false
+    private var batteryPct = 100
+    // The battery fell to BATTERY_STOP_PCT. Stays set until it is back at
+    // BATTERY_RESUME_PCT, also across a hand-back, so a weak charger cannot
+    // run the device down to empty in small steps.
+    private var batteryLow = false
 
     private val py get() = WorkerApp.py
     private fun now() = SystemClock.elapsedRealtime()   // counts time asleep too
@@ -63,6 +68,13 @@ class WorkerService : Service() {
         override fun onReceive(c: Context, i: Intent) {
             plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
             tempC = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f
+            val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            // A device without a battery (a TV box) reports none: never "low".
+            val present = i.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)
+            batteryPct = if (present && level >= 0 && scale > 0) level * 100 / scale else 100
+            if (batteryPct <= BATTERY_STOP_PCT) batteryLow = true
+            else if (batteryPct >= BATTERY_RESUME_PCT) batteryLow = false
             evaluate()
         }
     }
@@ -126,6 +138,8 @@ class WorkerService : Service() {
         val heatPaused = pausedReason?.startsWith("Too warm") == true
         return when {
             settings.chargingOnly && !plugged -> "Not charging"
+            settings.batteryGuard && batteryLow ->
+                "Battery low (%d%%), continuing at %d%%".format(batteryPct, BATTERY_RESUME_PCT)
             settings.wifiOnly && !unmetered -> "Not on Wi-Fi"
             tempC >= maxT || (heatPaused && tempC > maxT - 3) -> "Too warm (%.1f °C)".format(tempC)
             else -> null
@@ -335,6 +349,11 @@ class WorkerService : Service() {
         const val ACTION_FINISH = "net.fractumseraph.worker.FINISH"
         const val ACTION_ABORT = "net.fractumseraph.worker.ABORT"
         const val HAND_BACK_AFTER_MS = 30 * 60 * 1000L
+        // Encoding can use more power than a charger delivers. A device that
+        // runs empty switches off and usually stays off when it is charged
+        // again, so stop well before that and let it charge.
+        const val BATTERY_STOP_PCT = 20
+        const val BATTERY_RESUME_PCT = 60
         const val RETRY_AFTER_ERROR_MS = 5 * 60 * 1000L
 
         fun start(c: Context) {
