@@ -24,6 +24,11 @@ clean files have neither, anything in between is listed as UNSURE. For every
 WATERMARKED and UNSURE file an enlarged picture of the averaged corner is saved
 in --previews, so a doubtful one can be judged by eye in a second.
 
+Limits: the heavy compression leaves little of the text over a bright or busy
+picture, so a very short file with such a corner throughout can be missed.
+Before trusting a full run, try --check on one file you know has the text and
+one you know does not.
+
 Jobs that were encoded in chunks are skipped unless --all is given: the worker
 never draws the text on a chunk. Results are kept in --cache, so a second run
 (for example with --requeue) only looks at files that are new or changed.
@@ -50,8 +55,11 @@ from urllib.parse import quote
 CW, CH = 128, 32            # the bottom-left corner that is examined
 SEARCH = 4                  # the text may sit this many pixels off (font rendering differs between builds)
 REGION = (4, 2, 111, 27)    # x0, y0, x1, y1 inside the corner: the text's place plus the search margin
-MATCH_SURE, STRENGTH_SURE = 0.45, 6.0
-MATCH_MAYBE, STRENGTH_MAYBE = 0.25, 3.0
+# Set from test encodes at the real settings (SVT-AV1 preset 2, CRF 63 and 57):
+# 15 files without the text scored match <= 0.10 and strength <= 0.5; files with
+# it scored match 0.48-0.88, strength 1.9-22 (CRF 63 leaves very little of it).
+MATCH_SURE, STRENGTH_SURE = 0.30, 1.0
+MATCH_MAYBE, STRENGTH_MAYBE = 0.18, 0.3
 
 # The text as drawtext renders it (white on black), 128x32, zlib + base64.
 _MASK_B64 = (
@@ -158,9 +166,9 @@ def score_corner(mean_image):
 def verdict(res):
     if res is None:
         return "unreadable"
-    if res["match"] >= MATCH_SURE and res["strength"] >= STRENGTH_SURE and res["match"] >= res["decoy"] + 0.15:
+    if res["match"] >= MATCH_SURE and res["strength"] >= STRENGTH_SURE and res["match"] >= res["decoy"] + 0.2:
         return "watermarked"
-    if res["match"] >= MATCH_MAYBE and res["strength"] >= STRENGTH_MAYBE and res["match"] > res["decoy"]:
+    if res["match"] >= MATCH_MAYBE and res["strength"] >= STRENGTH_MAYBE and res["match"] >= res["decoy"] + 0.06:
         return "unsure"
     return "clean"
 
@@ -183,7 +191,7 @@ def _run_ffmpeg(args, timeout):
     return b''
 
 
-def corner_mean(path, max_frames=1500, timeout=900):
+def corner_mean(path, max_frames=800, timeout=900):
     """(averaged corner as CW*CH floats, number of frames) or (None, 0).
     Decodes key frames only (the demuxer drops the rest)."""
     vf = f"crop={CW}:{CH}:0:ih-{CH},format=gray"
@@ -207,9 +215,9 @@ def corner_mean(path, max_frames=1500, timeout=900):
         frames = len(data) // size
     if frames < 5:
         return None, 0
-    # Weighted average: a frame whose corner is flat (a dark scene, a fade,
-    # the credits) shows the text far more clearly than one full of detail,
-    # where the encoder has blurred it away, so flat frames count for more.
+    # Weighted average: a frame whose corner is dark and flat (a night scene,
+    # a fade, the credits) shows the text far more clearly than a bright one
+    # or one full of detail, where the encoder has blurred it away.
     x0, y0, x1, y1 = REGION
     total = [0.0] * size
     weight_sum = 0.0
@@ -220,10 +228,14 @@ def corner_mean(path, max_frames=1500, timeout=900):
             row = frame[y * CW + x0:y * CW + x1]
             detail += sum(abs(row[i + 1] - row[i]) for i in range(len(row) - 1))
         detail /= float((y1 - y0) * (x1 - x0 - 1))        # average step between neighbouring pixels
-        w = 1.0 / (detail + 0.5) ** 2
+        level = sum(frame[y0 * CW:y1 * CW]) / float((y1 - y0) * CW)
+        # White text shows less the brighter the picture behind it is.
+        w = max(0.0, 255.0 - level) / (detail + 0.5) ** 2
         weight_sum += w
         for i in range(size):
             total[i] += w * frame[i]
+    if weight_sum <= 0:
+        return None, 0
     return [v / weight_sum for v in total], frames
 
 
