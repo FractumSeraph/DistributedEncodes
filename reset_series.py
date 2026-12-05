@@ -115,7 +115,7 @@ def reset_in_file(job_ids):
                 pass  # pre-chunking database: no chunks table yet
             try:
                 conn.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, fail_count=0, "
-                             "chunked=0, chunkable=NULL, started_at=NULL, last_updated=? WHERE id=?",
+                             "chunked=0, chunkable=NULL, started_at=NULL, warnings=NULL, last_updated=? WHERE id=?",
                              (datetime.now(), job_id))
             except sqlite3.OperationalError:
                 conn.execute("UPDATE jobs SET status='queued', progress=0, worker_id=NULL, "
