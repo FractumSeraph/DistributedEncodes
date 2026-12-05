@@ -11,8 +11,8 @@ looks at the files. Run from the same directory as config.py:
     python3 find_watermarked.py --match x264-OFT --requeue --limit 50
 
 How it works: the worker drew small white text at 20% opacity in the
-bottom-left corner (drawtext, Arial 12 px, 10 px from the left and bottom
-edges, after scaling to 480 lines). For each file the key frames are decoded
+bottom-left corner (drawtext, 12 px, 10 px from the left and bottom edges,
+after scaling to 480 lines; in Arial, or in DejaVu Sans on older workers). For each file the key frames are decoded
 (only those, so a film takes a few seconds), the bottom-left corner of all of
 them is averaged, and the result is compared with the known shape of the text.
 The moving picture averages out; text that is in every frame does not.
@@ -54,15 +54,17 @@ from urllib.parse import quote
 
 CW, CH = 128, 32            # the bottom-left corner that is examined
 SEARCH = 4                  # the text may sit this many pixels off (font rendering differs between builds)
-REGION = (4, 2, 111, 27)    # x0, y0, x1, y1 inside the corner: the text's place plus the search margin
 # Set from test encodes at the real settings (SVT-AV1 preset 2, CRF 63 and 57):
 # 15 files without the text scored match <= 0.10 and strength <= 0.5; files with
 # it scored match 0.48-0.88, strength 1.9-22 (CRF 63 leaves very little of it).
 MATCH_SURE, STRENGTH_SURE = 0.30, 1.0
 MATCH_MAYBE, STRENGTH_MAYBE = 0.18, 0.3
 
-# The text as drawtext renders it (white on black), 128x32, zlib + base64.
-_MASK_B64 = (
+# The text as drawtext renders it (white on black, 128x32, zlib + base64), in
+# the fonts found in real encodes: Arial (the font the worker ships), DejaVu
+# Sans (what older workers on Linux drew it with) and a third one.
+_MASKS_B64 = {
+    "Arial": (
     "eNrt1X9IE2EYB/DvGjoVnQ6nDm2F4aKyUXkgZpAIQg2KRrkWBEqgkcwwVtRJf4RRmGQEpkhzRAwk02KWh2yGGpElqBHNlJWKOKVu"
     "ik5DN6O87uYPRhZeVARx3z/u4O55n8/73nvcAUKECBHCK0F/tXtK3bBvxLQJEDNcOlcViN5KVo9St3k9luifNiWcfPkTIwalRHXZ"
     "vZv1N/6wQsys9teNFIXH1jX9vr+rX+E/ZwwGLfs285QxyT41cxc4/H6uObqTYeJas4FWLdFu8j5X93y6jlgmHOwhAlmO6YYokA0u"
@@ -72,8 +74,34 @@ _MASK_B64 = (
     "U6z4rEXnh6A7+9TDZb/lGPBay3Vd9HNfcHd6jhZZ/EPISqDeLEM56+cCZTf5+un3RbQ+xjKvsJII8MW+AyEG5rhyOivyYhMWlKLq"
     "R1E5XwN8mbtYKdV54jd49kvzXEGc/6RMkjlZA8qhTKHT+PqSD2GasaGTY7QRgT7yaLe5uhQH++fsCaid36Z85m2oD/Cx3Tbt62B3"
     "TuPwdhH+9ac5Z+xnXoIyD3/MB18f1yyixYnYzv6Zzxml/7Vva2OnPj44Tv/GhH/iA7pm95dJ+yHhNydEiBAh/3++AXO4HU0="
-)
-MASK = [float(v) / 255.0 for v in zlib.decompress(base64.b64decode(_MASK_B64))]
+    ),
+    "DejaVu Sans": (
+    "eNpjYBgFo2AUjILhDjTekKD4yn8gMMYUV/mKQ0P0lW+XkhgptN912/vv53KZQfbHYFeBy37jb76c2nM0KbO/5XKEFIfxov2cMPtf"
+    "llx5w/P//8f1ogwM7B0PX1UzvAEGi3b1TAYG/v/MDC8br32bo3Py+zY+hozjUDNir33aLQ+0q/LRepjOlxXX389kA4qVP35dicf6"
+    "EJDFQNDUAbf/mByIEly4gIGh97SmSIsU2P9w+/dJqL65biBwqITB+HuqBEip+3MrnsqTDBr/p/HBdb48ryh/vhoo1stn9l0Ft/0X"
+    "5BjaP9ye0MB6GxL/VxheekBkZF8wMHy0hIc/3H4HBoYN9QwMBYsZGDx3fb1bxcSwvhjkbHmNf1wInS+DGBgCrjJo/GJlYDjqj9N6"
+    "8UMMjpdkpU42MOySgflfh4GBdcrzf///M/L9F8G0X5uBYUUOA0PGGpAUo+3jAoZz//4CVdtqvGOA62R4CUzHBh8g8b83HKf9ussZ"
+    "cpsYGMobGC6zwewHWpB2Qp5VDmjZB7D/lUD2lywEOgTDfgaGKSsYNqYh0hpMJ8z/BOyX2s/gdE5G4mR33UwGJPuLDgqKrQCa0ntS"
+    "Q7hFivefMjCSnyqLrkG1P65Rjd3ySQmD5yNrTv21ELtgOl+elZc7W0fQfobLMgzdHy7332lhR7afb9u325VAU9i7H7+sYmBo+/Bf"
+    "m2HqhzvZqPZzVV3/ca+ViYEh/PLXcwEQu2A6X1be/DCbnbD9cbvZaVLwgZxJFOg/68Mn6HZEZ6DsZwjY/+nDmUKuAbN/FIyCUTAK"
+    "RhAAAPhEGFQ="
+    ),
+    # A third font, taken from a real encode (its text sits on black there);
+    # which font it is is not known.
+    "third font": (
+    "eNrtletLlEEUxn9/hm0aaWVbFpLWBzONvFFpSHQ3REI/pIWarkoZZBeKSEPNSCWSFNPCNcmKLoim2e6amZekXXdX11001k3zUlKf"
+    "avY160Pm+iEQ4n3gDOc8Z2aeM/POzAsyZMiQ8f+iftsCO6boLJZypXDsQzZr7p/5zXMPC+4cNR2fZ9q6mIXJP8jeAHGNAfBp7g5P"
+    "5qb1YtjyeeatiV6QfGHqkipDa8y6epiUiO6o91coe9eR5UwO6A/lfbN0kJUkIgMe9YVGbeBpfUsAS60z43dp+ovhSEaRAc8Gk24f"
+    "OCL7jSdAna61lrvWr+FWlld6LA3wRSIc1aLxZplGQck1qSCxypx04RjxnQon0X6Y6FfQWeQmOGW3koIckm0hInAjUiQmb4gxEajr"
+    "IFflSt67ilZQxTn1p4fNnSoc/jOZ5i3YJUcn7GI2KEz4jMAKB1KpHgX2UkjNh7BnZN75Od93mFgNaddRH4Oj91zpB97k0Q73p/Fr"
+    "H86uf1zYylp9nymICYloF3ZJ6LsbWaOBVcPMfqr8JnL1fTazlszLItzaZB6emDlG8bdR74S9la70ldVENLcFPW/0mdV3imrFdvcE"
+    "8kEi3op9PnsO/AysfwmeNsFNSRkvKycrJC/jgmiswZL4mC+cL+R+KERVuPz+Lcpf7lepdZavCSXcHEbpVSehOQj7X8BdI/5aEVuE"
+    "TaMQVaU04aEXu+2Jyqk/pCBNVD+eB+YQ1FFwwPUB3N4m7oky9Lf+qPNQd9mKCzZC5YhxDwntg1Bm1MX24NcokgPCPrPp9aCpVngR"
+    "b4a6kkg7I9xTg4bEDrGAhN7eZHgs3p+IOtcXwL+kz9K0+x8+fB8X+eEdW2R9h/zvkyFDhoy/4QeXL+gC"
+    ),
+}
+MASKS = {name: [float(v) / 255.0 for v in zlib.decompress(base64.b64decode(data))]
+         for name, data in _MASKS_B64.items()}
 
 
 def _highpass(img, radius=3):
@@ -96,6 +124,28 @@ def _highpass(img, radius=3):
     return out
 
 
+def _remove_lines(img):
+    """Take out what is constant along a row or a column: the edge of a black
+    bar running through the corner is far stronger than the text and would
+    otherwise drown it. Text is never constant along a line."""
+    out = list(img)
+    for y in range(CH):
+        row = sorted(out[y * CW:(y + 1) * CW])
+        mid = row[CW // 2]
+        for x in range(CW):
+            out[y * CW + x] -= mid
+    for x in range(CW):
+        col = sorted(out[x::CW])
+        mid = col[CH // 2]
+        for y in range(CH):
+            out[y * CW + x] -= mid
+    return out
+
+
+def _shape(img):
+    return _remove_lines(_highpass(img))
+
+
 def _flip(mask, upside_down):
     """The text mirrored left to right, kept in the same place (and also turned
     upside down when asked)."""
@@ -111,15 +161,27 @@ def _flip(mask, upside_down):
     return out
 
 
-_TEMPLATE = _highpass(MASK)
-# Mirror images of the text: what the match looks like for a shape of the same
-# kind that is not there.
-_DECOYS = [_highpass(_flip(MASK, False)), _highpass(_flip(MASK, True))]
+def _region(mask):
+    """x0, y0, x1, y1 inside the corner: the text's place plus the search margin."""
+    xs = [i % CW for i, v in enumerate(mask) if v > 0]
+    ys = [i // CW for i, v in enumerate(mask) if v > 0]
+    pad = SEARCH + 2
+    return (max(0, min(xs) - pad), max(0, min(ys) - pad), min(CW, max(xs) + pad + 1), min(CH, max(ys) + pad + 1))
 
 
-def _correlate(image, template, dx, dy):
+# Per font: (shape of the text, where to look, mirror images of the text). The
+# mirror images show what the match looks like for a shape of the same kind
+# that is not there.
+_TEMPLATES = {name: (_shape(mask), _region(mask), [_shape(_flip(mask, False)), _shape(_flip(mask, True))])
+              for name, mask in MASKS.items()}
+# The corner area any of the fonts can occupy: used to judge how flat a frame is.
+REGION = (min(t[1][0] for t in _TEMPLATES.values()), min(t[1][1] for t in _TEMPLATES.values()),
+          max(t[1][2] for t in _TEMPLATES.values()), max(t[1][3] for t in _TEMPLATES.values()))
+
+
+def _correlate(image, template, region, dx, dy):
     """(match, strength) of the template moved by (dx, dy) against the image."""
-    x0, y0, x1, y1 = REGION
+    x0, y0, x1, y1 = region
     a, t = [], []
     for y in range(y0, y1):
         ty = y - dy
@@ -148,19 +210,25 @@ def _correlate(image, template, dx, dy):
 
 def score_corner(mean_image):
     """mean_image: CW*CH averaged grey levels (0-255) of the corner.
-    Returns dict(match, strength, decoy): match and strength of the best
-    placement of the text, decoy the best match of its mirror images."""
-    hp = _highpass(mean_image)
-    best = (-2.0, 0.0)
-    decoy = -2.0
-    for dy in range(-SEARCH, SEARCH + 1):
-        for dx in range(-SEARCH, SEARCH + 1):
-            m, s = _correlate(hp, _TEMPLATE, dx, dy)
-            if m > best[0]:
-                best = (m, s)
-            for d in _DECOYS:
-                decoy = max(decoy, _correlate(hp, d, dx, dy)[0])
-    return {"match": round(best[0], 3), "strength": round(best[1], 2), "decoy": round(decoy, 3)}
+    Returns dict(match, strength, decoy, font) for the font that fits best:
+    match and strength of the best placement of the text, decoy the best match
+    of its mirror images."""
+    hp = _shape(mean_image)
+    result = None
+    for font, (template, region, decoys) in _TEMPLATES.items():
+        best = (-2.0, 0.0)
+        decoy = -2.0
+        for dy in range(-SEARCH, SEARCH + 1):
+            for dx in range(-SEARCH, SEARCH + 1):
+                m, st = _correlate(hp, template, region, dx, dy)
+                if m > best[0]:
+                    best = (m, st)
+                for d in decoys:
+                    decoy = max(decoy, _correlate(hp, d, region, dx, dy)[0])
+        if result is None or best[0] > result["match"]:
+            result = {"match": round(best[0], 3), "strength": round(best[1], 2), "decoy": round(decoy, 3),
+                      "font": font}
+    return result
 
 
 def verdict(res):
@@ -191,7 +259,7 @@ def _run_ffmpeg(args, timeout):
     return b''
 
 
-def corner_mean(path, max_frames=800, timeout=900):
+def corner_mean(path, max_frames=500, timeout=900):
     """(averaged corner as CW*CH floats, number of frames) or (None, 0).
     Decodes key frames only (the demuxer drops the rest)."""
     vf = f"crop={CW}:{CH}:0:ih-{CH},format=gray"
@@ -246,6 +314,24 @@ def scan_file(path):
     res = score_corner(mean)
     res["frames"] = frames
     return res, mean
+
+
+CACHE_VERSION = 2      # 2: two fonts, and the averaged corner itself is kept
+
+
+def pack_mean(mean):
+    """The averaged corner as text for the cache (16-bit, zlib, base64), so a
+    later change to the detection can be judged without decoding the files again."""
+    raw = bytearray()
+    for v in mean:
+        n = max(0, min(65535, int(round(v * 256))))
+        raw += bytes((n >> 8, n & 255))
+    return base64.b64encode(zlib.compress(bytes(raw), 6)).decode()
+
+
+def unpack_mean(text):
+    raw = zlib.decompress(base64.b64decode(text))
+    return [((raw[i] << 8) | raw[i + 1]) / 256.0 for i in range(0, len(raw), 2)]
 
 
 def save_preview(mean, out_png):
@@ -325,7 +411,7 @@ def check_files(paths, previews):
             continue
         v = verdict(res)
         print(f"{path}: {v.upper()}  match {res['match']:.2f} (mirror image {res['decoy']:.2f}), "
-              f"strength {res['strength']:.1f}, {res['frames']} key frames")
+              f"strength {res['strength']:.1f}, font {res['font']}, {res['frames']} key frames")
         if previews:
             out = os.path.join(previews, os.path.splitext(os.path.basename(path))[0] + '.png')
             save_preview(mean, out)
@@ -401,7 +487,8 @@ def main():
         st = os.stat(path)
         return [st.st_size, int(st.st_mtime)]
 
-    todo = [(rel, path) for rel, path in files if (cache.get(rel) or {}).get('stamp') != stamp(path)]
+    todo = [(rel, path) for rel, path in files
+            if (cache.get(rel) or {}).get('stamp') != stamp(path) or (cache.get(rel) or {}).get('v') != CACHE_VERSION]
     print(f"[*] {len(files)} file(s) to judge under {root} ({chunked} chunked job(s) skipped, "
           f"{len(files) - len(todo)} already examined in {args.cache}).")
 
@@ -419,7 +506,8 @@ def main():
         for rel, st, res, mean, err in pool.map(work, todo):
             done += 1
             if st is not None:
-                cache[rel] = {'stamp': st, 'result': res}
+                cache[rel] = {'stamp': st, 'result': res, 'v': CACHE_VERSION,
+                              'mean': pack_mean(mean) if mean is not None else None}
                 v = verdict(res)
                 if args.previews and mean is not None and v in ('watermarked', 'unsure'):
                     save_preview(mean, os.path.join(args.previews, v, rel.replace('/', '__')[:-4] + '.png'))
@@ -445,10 +533,11 @@ def main():
     hours = sum(r[2][4] for r in marked) / 3600.0
     if marked:
         print(f"The WATERMARKED files are {hours:.0f} hours of video to encode again.\n")
-        by = collections.Counter((_machine(r[2][2]) or '(no job)', r[2][3] or '?') for r in marked)
-        print("  By machine and worker version:")
-        for (machine, version), n in sorted(by.items(), key=lambda kv: -kv[1]):
-            print(f"    {n:5d}  {machine}  (worker {version})")
+        by = collections.Counter((_machine(r[2][2]) or '(no job)', r[2][3] or '?', r[3].get('font', '?'))
+                                 for r in marked)
+        print("  By machine, worker version and font of the text:")
+        for (machine, version, font), n in sorted(by.items(), key=lambda kv: -kv[1]):
+            print(f"    {n:5d}  {machine}  (worker {version}, {font})")
     for title, group in (("WATERMARKED", marked), ("UNSURE (look at the preview picture)", unsure)):
         if group:
             print(f"\n{title}:")
@@ -458,10 +547,10 @@ def main():
                 print(f"  ... and {len(group) - 40} more (all of them are in {args.csv})")
     if args.csv and (marked or unsure):
         with open(args.csv, 'w') as f:
-            f.write("verdict,match,strength,mirror,frames,worker,worker_version,job_status,minutes,file\n")
+            f.write("verdict,match,strength,mirror,frames,font,worker,worker_version,job_status,minutes,file\n")
             for v, rel, job, res in marked + unsure:
                 f.write(f"{v},{res['match']},{res['strength']},{res['decoy']},{res.get('frames', 0)},"
-                        f"\"{job[2]}\",{job[3]},{job[1]},{job[4] / 60:.0f},\"{rel}\"\n")
+                        f"{res.get('font', '')},\"{job[2]}\",{job[3]},{job[1]},{job[4] / 60:.0f},\"{rel}\"\n")
         print(f"\n[*] List written to {args.csv}" + (f", pictures to {args.previews}/" if args.previews else "") + ".")
 
     if not args.requeue:
