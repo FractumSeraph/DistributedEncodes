@@ -19,3 +19,8 @@ db_backups/
 *.rejected_ram-wal
 *.rejected_ram-shm
 FractumWorker.apk
+
+# find_watermarked.py output
+watermark_scan.json
+watermarked.csv
+watermark_previews/

@@ -580,6 +580,30 @@ Only files still in `COMPLETED_DIRECTORY` are checked. `--requeue` asks the
 running manager to delete the output and queue the job again, so it is safe in
 RAM mode.
 
+### `find_watermarked.py`
+Finds finished encodes that have the `@FractumSeraph` text burned into the
+picture (workers started with `--watermark`). The server never recorded that
+flag, so the script looks at the files: it decodes only the key frames,
+averages the bottom-left corner of all of them (the moving picture averages
+out, text that is in every frame does not) and compares the result with the
+known shape of the text.
+```bash
+python3 find_watermarked.py --match x264-OFT              # report only (safe)
+python3 find_watermarked.py --check some/file.mp4         # score single files
+python3 find_watermarked.py --match x264-OFT --requeue --limit 50
+```
+- Files are listed as **WATERMARKED**, **UNSURE** or clean. For the first two
+  an enlarged picture of the averaged corner is saved in `watermark_previews/`,
+  so a doubtful one can be judged by eye, and the list is written to
+  `watermarked.csv` with the machine and worker version that made each file.
+- Jobs that were encoded in chunks are skipped (the text is never drawn on a
+  chunk); `--all` looks at them too.
+- Results are kept in `watermark_scan.json`, so a second run only looks at new
+  or changed files. It runs at low priority, two files at a time (`--jobs`).
+- `--requeue` asks the running manager to delete the output and queue the job
+  again, for WATERMARKED files only, the oldest worker versions first, at most
+  `--limit` of them. Nothing is changed without it.
+
 ### `update.sh` / `update.ps1`
 Pull the latest code from git on the manager host. `update.sh` then restarts the `distributed-encodes.service` unit (user or system) when the code really changed; `update.ps1` asks you to restart the manager yourself. With the built-in auto-update below neither is needed.
 
