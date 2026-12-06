@@ -224,7 +224,7 @@ except ImportError as _e:
 DEFAULT_MANAGER_URL = "https://encode.fractumseraph.net/"
 DEFAULT_USERNAME = "Anonymous"
 DEFAULT_WORKERNAME = f"Node-{int(time.time())}"
-WORKER_VERSION = "3.21.0"
+WORKER_VERSION = "3.22.0"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
@@ -1560,6 +1560,7 @@ AUTO_JOBS = {"on": False, "max": 1, "target": 90.0, "last": ""}
 AUTO_SAMPLE_SEC = 60
 AUTO_SAMPLES_PER_WINDOW = 5                  # decide on 5-minute averages
 AUTO_HOLD_AFTER_RETIRE = 1800                # no new slot for 30 minutes after one was retired
+AUTO_REMEMBER_OVERLOAD = 6 * 3600            # a slot count the CPU could not carry is not tried again for 6 hours
 AUTO_EST_RAM_PER_ENCODE = 800 * 1024 ** 2    # until measured
 AUTO_RAM_KEEP_FREE = 1536 * 1024 ** 2        # do not add below this much free after the new encode
 AUTO_RAM_LOW = 1024 * 1024 ** 2              # retire a slot below this much free
@@ -1689,11 +1690,75 @@ def _proc_usage(pid):
             return None
     return None
 
-def auto_default_max(cores=None, total_ram=None):
-    """Default --max-jobs: about half the CPU threads (each SVT-AV1 encode
-    already runs several threads), what memory allows, at most 16."""
+def physical_cores():
+    """Number of real CPU cores (not hyper-threads), or None when it cannot
+    be found out."""
+    if _psutil is not None:
+        try:
+            n = _psutil.cpu_count(logical=False)
+            if n:
+                return int(n)
+        except Exception:
+            pass
+    try:
+        if sys.platform.startswith('linux') or IS_ANDROID:
+            import glob
+            groups = set()
+            for path in glob.glob('/sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list'):
+                with open(path) as f:
+                    groups.add(f.read().strip())
+            if groups:
+                return len(groups)
+            seen, phys, core = set(), None, None
+            with open('/proc/cpuinfo') as f:
+                for line in f:
+                    if line.startswith('physical id'):
+                        phys = line.split(':', 1)[1].strip()
+                    elif line.startswith('core id'):
+                        core = line.split(':', 1)[1].strip()
+                    elif not line.strip() and core is not None:
+                        seen.add((phys, core)); phys = core = None
+            if core is not None:
+                seen.add((phys, core))
+            return len(seen) or None
+        if platform.system() == 'Windows':
+            class _SLPI(ctypes.Structure):
+                _fields_ = [("ProcessorMask", ctypes.c_size_t), ("Relationship", ctypes.c_int),
+                            ("Reserved", ctypes.c_ulonglong * 2)]
+            size = ctypes.c_ulong(0)
+            k32 = ctypes.windll.kernel32
+            k32.GetLogicalProcessorInformation(None, ctypes.byref(size))
+            count = size.value // ctypes.sizeof(_SLPI)
+            if count:
+                buf = (_SLPI * count)()
+                if k32.GetLogicalProcessorInformation(buf, ctypes.byref(size)):
+                    n = sum(1 for e in buf if e.Relationship == 0)      # RelationProcessorCore
+                    if n:
+                        return n
+            out = subprocess.run(['powershell', '-NoProfile', '-Command',
+                                  '(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum'],
+                                 capture_output=True, text=True, timeout=30).stdout.strip()
+            return int(out) if out.isdigit() and int(out) > 0 else None
+        if sys.platform == 'darwin':
+            out = subprocess.run(['sysctl', '-n', 'hw.physicalcpu'], capture_output=True, text=True,
+                                 timeout=10).stdout.strip()
+            return int(out) if out.isdigit() and int(out) > 0 else None
+    except Exception:
+        pass
+    return None
+
+def auto_default_max(cores=None, total_ram=None, physical=None):
+    """Default --max-jobs: one slot per two real CPU cores (an SVT-AV1 encode
+    keeps about four threads busy, and a hyper-thread is not a second core: on
+    8 cores / 16 threads four encodes already use the whole CPU), what memory
+    allows, at most 16. cores is the number of threads; when the number of
+    real cores cannot be found out, every thread is counted as a core (one
+    slot per two threads, as before 3.22.0)."""
     cores = cores or os.cpu_count() or 1
-    by_cpu = max(1, cores // 2)
+    if physical is None:
+        physical = (physical_cores() if cores == (os.cpu_count() or 1) else None) or cores
+    physical = max(1, min(int(physical), cores))
+    by_cpu = max(1, physical // 2)
     by_ram = 16
     if total_ram:
         by_ram = max(1, int((total_ram - AUTO_RAM_KEEP_FREE) // AUTO_EST_RAM_PER_ENCODE))
@@ -1704,7 +1769,9 @@ def auto_decide(window, n, max_jobs, target, prev_over):
     cpu (whole machine, %), ff_cpu (FFmpeg's share, % or None), ff_rss (bytes
     or None), avail (free bytes or None), encoding (slots encoding),
     all_busy (every slot working), all_encoding (every slot encoding),
-    jobs (optional: which job each slot was on; a slot is added only when
+    all_video (optional: every slot is on a video encode; an audio job, even
+    a long one, uses next to no CPU and says nothing about room for another
+    video encode), jobs (optional: which job each slot was on; a slot is added only when
     every slot kept the same job through the window, so the numbers are not
     those of a short audio job or of an encode that has just started).
     Returns (action, reason, over): action is 'add', 'retire' or None."""
@@ -1733,7 +1800,7 @@ def auto_decide(window, n, max_jobs, target, prev_over):
             why = f"CPU at {cpu:.0f}%, over the {target:.0f}% target"
         return "retire", why, over
     if (not over and n < max_jobs and enc > 0
-            and all(x["all_busy"] and x["all_encoding"] for x in window)
+            and all(x["all_busy"] and x["all_encoding"] and x.get("all_video", True) for x in window)
             and len({x.get("jobs") for x in window}) == 1):
         per_enc = (ff if ff is not None else cpu) / enc
         room_cpu = cpu + per_enc <= target
@@ -1811,6 +1878,7 @@ def _auto_jobs_loop(pool, on_change=None):
     prev_t = time.time()
     window, prev_over = [], False
     hold_until = 0.0
+    too_many = {}                              # slot count -> when the CPU last proved unable to carry it
     while not SHUTDOWN_EVENT.wait(AUTO_SAMPLE_SEC):
         pool.reap()
         now = time.time()
@@ -1849,6 +1917,7 @@ def _auto_jobs_loop(pool, on_change=None):
             "encoding": sum(1 for ph in phases if ph == "Encoding"),
             "all_busy": all(ph in _BUSY_PHASES for ph in phases),
             "all_encoding": all(ph == "Encoding" for ph in phases),
+            "all_video": all((WORKER_DETAILS.get(w) or {}).get("kind", "video") == "video" for w in active),
             "jobs": frozenset((w, (WORKER_DETAILS.get(w) or {}).get("job_start")) for w in active),
         })
         if len(window) < AUTO_SAMPLES_PER_WINDOW:
@@ -1858,12 +1927,16 @@ def _auto_jobs_loop(pool, on_change=None):
         window = []
         if action == "add" and time.time() < hold_until:
             action = None                      # it just gave a slot up: don't flip-flop
+        if action == "add" and time.time() - too_many.get(n + 1, 0) < AUTO_REMEMBER_OVERLOAD:
+            action = None                      # that many overloaded this machine not long ago
         if action == "add":
             pool.add()
             AUTO_JOBS["last"] = f"{n} -> {n + 1} ({why})"
             safe_print(f"[*] Auto jobs: {n} -> {n + 1} ({why}).")
         elif action == "retire":
             if pool.retire_one():
+                if "memory" not in why:
+                    too_many[n] = time.time()
                 hold_until = time.time() + AUTO_HOLD_AFTER_RETIRE
                 AUTO_JOBS["last"] = f"{n} -> {n - 1} ({why})"
                 safe_print(f"[*] Auto jobs: {n} -> {n - 1} after its current job ({why}).")
@@ -4131,6 +4204,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
         if d is not None:
             d.update({"file": f"{filename} [{chunk_tag}]",
                       "phase": "Probe" if kind == 'audio' else "Encoding",
+                      "kind": "audio" if kind == 'audio' else "video",
                       "pct": 0, "job_start": time.time()})
         log(worker_id, f"Chunk job: {filename} [{chunk_tag}/{total}] ({dur_sec/60:.1f}m slice)")
         # Without the TUI the slot kept reading "Idle" until ffmpeg's first
@@ -4787,7 +4861,8 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                 job_id = _r_job_id
                 d = WORKER_DETAILS.get(worker_id)
                 if d is not None:
-                    d.update({"file": _r_job_id, "phase": "Encoding", "pct": _r_pct, "job_start": time.time()})
+                    d.update({"file": _r_job_id, "phase": "Encoding", "kind": "video", "pct": _r_pct,
+                              "job_start": time.time()})
                 post_status("processing", _r_pct, _r_total_min)
 
                 _r_p1     = _r_partial + '.p1.mp4'
@@ -5103,7 +5178,8 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                     log(worker_id, f"Job: {job['filename']}")
                 d = WORKER_DETAILS.get(worker_id)
                 if d is not None:
-                    d.update({"file": job['filename'], "phase": "Probe", "pct": 0, "job_start": time.time()})
+                    d.update({"file": job['filename'], "phase": "Probe", "kind": "video", "pct": 0,
+                              "job_start": time.time()})
 
                 # Per-job output filename so a leftover resume checkpoint can
                 # never point at a DIFFERENT job's partial data. Previously every
