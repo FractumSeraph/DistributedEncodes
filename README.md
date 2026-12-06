@@ -31,7 +31,7 @@ Encoded output is intended for [https://vsv.fractumseraph.net/](https://vsv.frac
 | `--username NAME` | `Anonymous` | Display name for the scoreboard |
 | `--workername NAME` | `Node-<timestamp>` | Identifier for this machine |
 | `--jobs N\|auto` | `auto` | Job slots (videos or chunks encoded at once). `auto` starts with one and adds or retires slots to suit the machine (see *Auto jobs* below); a number keeps exactly that many |
-| `--max-jobs N` | about half the CPU threads, limited by memory, at most 16 | Auto jobs: never run more slots than this |
+| `--max-jobs N` | one per two real CPU cores (hyper-threads not counted), limited by memory, at most 16 | Auto jobs: never run more slots than this |
 | `--target-cpu PCT` | `90` | Auto jobs: add slots only while total CPU use stays under this, counting other programs |
 | `--series-id N` | *(all)* | Lock this worker to a specific series |
 | `--secret TOKEN` | `$WORKER_SECRET` env | Override the auth token |
@@ -54,9 +54,10 @@ The `WORKER_SECRET` environment variable is the preferred way to pass the auth t
 **Auto jobs** (worker 3.20.0+, the default). One SVT-AV1 encode often cannot keep every core busy, and how many encodes a machine can run at once depends on its cores, its memory and whatever else it is doing. With `--jobs auto` the worker works this out itself:
 
 - It measures the whole machine's CPU and free memory every minute, and decides every 5 minutes.
-- **Adding a slot:** only when every slot is busy encoding, the CPU would stay under `--target-cpu` (90%) with one more encode (judged from what one encode uses on this machine), at least 1.5 GB of memory would be left free, and `--max-jobs` is not reached. A new slot starts with downloading, so slots are added one at a time.
+- **Adding a slot:** only when every slot is busy encoding video (a slot on an audio job uses next to no CPU and proves nothing), the CPU would stay under `--target-cpu` (90%) with one more encode (judged from what one encode uses on this machine), at least 1.5 GB of memory would be left free, and `--max-jobs` is not reached. A new slot starts with downloading, so slots are added one at a time.
 - **Giving way:** when the CPU stays above the target (plus 5%) for two decisions in a row, for example because you started a game or a compile, one slot is retired. When less than 1 GB of memory is free, one is retired at once. A retired slot finishes the job in hand first (nothing is thrown away), and it never goes below one slot.
 - Paused time, time outside the timer's window and idle slots (no work from the manager) are not counted.
+- **Remembering:** a number of slots that had to be reduced because the CPU was over the target is not tried again for 6 hours.
 - Changes are logged, e.g. `[*] Auto jobs: 2 -> 3 (CPU 48%, 9.1 GB free).` The TUI's title shows `jobs: auto, 3 of max 8`.
 - The last count is saved in `worker_config.json` and the next run starts there (or with as many slots as there are partial encodes to resume), so it does not ramp up from one every time.
 
