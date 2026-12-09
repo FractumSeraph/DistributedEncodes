@@ -145,6 +145,17 @@ The script asks for a username and a worker name (press Enter to use the compute
 - The worker updates itself and restarts in the same window (worker 3.20.1+). Before that, the restart on Windows could close the window (Windows Terminal) and leave the worker stopped.
 - The worker picks its number of job slots itself (*Auto jobs*). Append `?jobs=2` for a fixed number, or `?series_id=X` to focus on one series. To use both, put the address in quotes, because PowerShell treats a bare `&` specially: `irm "https://encode.fractumseraph.net/install/windows?jobs=2&series_id=X" | iex`.
 
+**Running in the background on Windows** (no window, starts with the computer). In an **administrator** PowerShell window (right-click Start → *Terminal (Admin)*):
+```powershell
+irm https://encode.fractumseraph.net/install/windows-service | iex
+```
+- It sets the worker up exactly as above (same `FractumWorker` folder, same saved name), then registers a scheduled task named `FractumWorker` instead of running the worker in the window.
+- The task starts with Windows, before anyone logs in, shows no window, and is started again by Windows if it ever ends. It runs as the user who ran the command, without administrator rights and without storing a password.
+- **One job at a time** by default, at low priority, so the computer stays usable. Append `?jobs=2` (or `?jobs=auto`) for more.
+- Output goes to `FractumWorker\service.log` (kept under 5 MB). The worker updates itself as usual.
+- Stop it: `Stop-ScheduledTask -TaskName FractumWorker`. Remove it: `Unregister-ScheduledTask -TaskName FractumWorker -Confirm:$false`. Stopping ends the encode in hand; the server gives that work to someone else after its usual wait.
+- Do not also run the worker in a window on the same computer under the same name.
+
 <details>
 <summary><b>Manual setup</b> (if you'd rather not pipe a script into your shell)</summary>
 
