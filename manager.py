@@ -4388,7 +4388,9 @@ as_user env WORKER_SECRET={secret_q} python3 worker.py --username "{u}" --worker
 # substitution because the script's own braces would collide with an f-string.
 WINDOWS_INSTALL_PS = r"""# Fractum Worker - Windows bootstrap (served by the manager)
 # Usage:  irm __BASE__/install/windows | iex
+#         irm __BASE__/install/windows-service | iex    (background task; run it in an administrator window)
 $ErrorActionPreference = "Stop"
+$AsService = __SERVICE__
 # Windows PowerShell 5.1 draws a progress bar for every download, which makes
 # them many times slower; and old Windows 10 builds do not offer TLS 1.2 by default.
 $ProgressPreference = "SilentlyContinue"
@@ -4397,6 +4399,16 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::S
 Write-Host ""
 Write-Host "=== Fractum Distributed Encoder :: Worker Setup ===" -ForegroundColor Cyan
 Write-Host ""
+
+if ($AsService) {
+    # A task that starts with Windows can only be created by an administrator.
+    $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $IsAdmin) {
+        Write-Host "[!] Setting up the background task needs an administrator window." -ForegroundColor Red
+        Write-Host "    Right-click the Start button, choose 'Terminal (Admin)' or 'Windows PowerShell (Admin)', and run the same command there."
+        return
+    }
+}
 
 # Everything lives in ~\FractumWorker so re-running the one-liner resumes this worker.
 $WorkDir = Join-Path $env:USERPROFILE "FractumWorker"
@@ -4473,15 +4485,86 @@ try {
 }
 
 # --- 5. Run it ---
+if ($AsService) {
+    # A scheduled task that starts with Windows, before anyone logs in, and has
+    # no window. It runs as this user without elevated rights and without a
+    # stored password ("S4U"), so it has what this user has: this folder, this
+    # Python. Windows restarts it if it ever ends.
+    $TaskName = "FractumWorker"
+    $PyExe = ""
+    try { $PyExe = "$(& $Py -c 'import sys; print(sys.executable)')".Trim() } catch {}
+    if (-not $PyExe -or -not (Test-Path -LiteralPath $PyExe)) {
+        Write-Host "[!] Could not find out where Python is installed; the background task was not set up." -ForegroundColor Red
+        return
+    }
+    $NameArgs = ""
+    if ($UserArgs.Count -gt 0) { $NameArgs = " --username $FractumUser --workername $WorkerName" }
+    $CmdFile = Join-Path $WorkDir "run_service.cmd"
+    $Lines = @(
+        '@echo off',
+        'rem Fractum Worker as a background task. Written by the installer: run the installer again to change it.',
+        'chcp 65001 >nul',
+        'cd /d "%~dp0"',
+        'set PYTHONIOENCODING=utf-8:replace',
+        'set PYTHONUNBUFFERED=1',
+        'if exist service.log for %%F in (service.log) do if %%~zF GTR 5000000 move /y service.log service.old.log >nul',
+        'echo ==== started %DATE% %TIME% ====>> service.log',
+        ('type NUL | "' + $PyExe + '" worker.py --no-tui --manager "__MANAGER__" --jobs __JOBS____EXTRA_CMD__' + $NameArgs + ' >> service.log 2>&1')
+    )
+    [IO.File]::WriteAllLines($CmdFile, $Lines, (New-Object Text.UTF8Encoding($false)))
+    try {
+        $Identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $Action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot "System32\cmd.exe") -Argument ('/c "' + $CmdFile + '"') -WorkingDirectory $WorkDir
+        $Trigger = New-ScheduledTaskTrigger -AtStartup
+        $Principal = New-ScheduledTaskPrincipal -UserId $Identity -LogonType S4U -RunLevel Limited
+        $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Description "Fractum distributed encoding worker (background)" -Force | Out-Null
+        Start-ScheduledTask -TaskName $TaskName
+    } catch {
+        Write-Host "[!] Could not create the background task: $($_.Exception.Message)" -ForegroundColor Red
+        return
+    }
+    Start-Sleep -Seconds 10
+    $State = "$((Get-ScheduledTask -TaskName $TaskName).State)"
+    $LogFile = Join-Path $WorkDir "service.log"
+    Write-Host "[+] Background task '$TaskName' is set up (state: $State)." -ForegroundColor Green
+    Write-Host "    It starts with Windows, before anyone logs in, shows no window, and runs __JOBS__ job(s) at a time."
+    Write-Host ('    Log:     ' + $LogFile)
+    Write-Host ('    Stop:    Stop-ScheduledTask -TaskName ' + $TaskName + '      (start again: Start-ScheduledTask -TaskName ' + $TaskName + ')')
+    Write-Host ('    Remove:  Unregister-ScheduledTask -TaskName ' + $TaskName + ' -Confirm:$false')
+    Write-Host "    Do not also run this worker in a window on this computer: two workers with one name get in each other's way."
+    if (Test-Path -LiteralPath $LogFile) {
+        Write-Host "    The log so far:"
+        Get-Content -LiteralPath $LogFile -Tail 8 | ForEach-Object { Write-Host ('    | ' + $_) }
+    }
+    if ($State -ne "Running") {
+        $Last = ""
+        try { $Last = "0x{0:X}" -f (Get-ScheduledTaskInfo -TaskName $TaskName).LastTaskResult } catch {}
+        Write-Host "[!] The task is not running (last result: $Last). Look at the log above, or at the task 'FractumWorker' in Task Scheduler." -ForegroundColor Yellow
+        Write-Host "    If this Windows account has no password, Windows may refuse to run background tasks for it: give the account a password and run this command again."
+    }
+    return
+}
 $env:WORKER_SECRET = '__SECRET__'
 Write-Host "[*] Starting worker (press 'q' in the TUI or Ctrl+C to stop)..." -ForegroundColor Cyan
 $RunArgs = @("worker.py", "--manager", "__MANAGER__", "--jobs", "__JOBS__"__EXTRA__) + $UserArgs
 & $Py @RunArgs
 """
 
+@app.route('/install/windows-service')
+def install_script_windows_service():
+    """irm https://<manager>/install/windows-service | iex  (administrator window)
+
+    The same set-up as /install/windows, but instead of running the worker in
+    the window it registers a scheduled task that starts it with Windows, with
+    no window, as the installing user. One job at a time unless ?jobs= says
+    otherwise."""
+    return install_script_windows(service=True)
+
 @app.route('/install/windows')
 @app.route('/install.ps1')
-def install_script_windows():
+def install_script_windows(service=False):
     """Windows one-liner:  irm https://<manager>/install/windows | iex
 
     Unlike /install there are no username/workername query params — the script
@@ -4490,12 +4573,17 @@ def install_script_windows():
     skip the prompts). jobs, series_id and wallet behave the same as on
     /install."""
     j = _jobs_arg(request.args.get('jobs'))
+    if service and not request.args.get('jobs'):
+        j = '1'                     # a background worker should not be noticed
     s_id = request.args.get('series_id', '')
     if s_id and not _is_int_text(s_id): s_id = ''
     wallet = sanitize_wallet(request.args.get('wallet'))
     extra = f', "--series-id", "{s_id}"' if s_id else ''
     if wallet: extra += f', "--wallet", "{wallet}"'
+    extra_cmd = (f' --series-id {s_id}' if s_id else '') + (f' --wallet {wallet}' if wallet else '')
     script = (WINDOWS_INSTALL_PS
+              .replace('__SERVICE__', '$true' if service else '$false')
+              .replace('__EXTRA_CMD__', extra_cmd)
               .replace('__BASE__', SERVER_URL_DISPLAY.rstrip('/'))
               .replace('__MANAGER__', SERVER_URL_DISPLAY)
               .replace('__SECRET__', WORKER_SECRET.replace("'", "''"))
