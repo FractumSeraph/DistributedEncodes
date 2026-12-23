@@ -224,7 +224,7 @@ except ImportError as _e:
 DEFAULT_MANAGER_URL = "https://encode.fractumseraph.net/"
 DEFAULT_USERNAME = "Anonymous"
 DEFAULT_WORKERNAME = f"Node-{int(time.time())}"
-WORKER_VERSION = "3.23.0"
+WORKER_VERSION = "3.24.0"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
@@ -1233,9 +1233,36 @@ SUBTITLE_CLAMP_ARGS = ['-bsf:s', 'setts=duration=if(eq(NEXT_PTS\\,NOPTS)\\,min(D
 # FFmpeg then moved every later line of that track to just after the line
 # before the gap ("Packet duration ... is out of range"), or, writing a
 # fragmented file, stopped with the assertion "next_dts <= 0x7fffffff", after
-# which the film was encoded without any subtitles. With a millisecond tick
-# the limit is 24 days. Works the same on FFmpeg 6, 8 and 9.
-SUBTITLE_TIMEBASE_ARGS = ['-time_base:s', '1/1000']
+# which the film was encoded without any subtitles.
+#
+# The cure is a coarser tick, but not a much coarser one. FFmpeg's mp4 muxer
+# decides when to end a subtitle line by comparing that track's clock with the
+# raw timestamps of the video and audio packets, whose ticks are 1/16000 to
+# 1/90000 of a second. While the subtitle tick is finer than theirs that test
+# only fires when the next line arrives, as intended. With a millisecond tick
+# (worker 3.23.0) it fired on every packet, and a fragmented file with a
+# picture then stopped at the first pair of lines close together with
+# "Assertion next_dts >= 0 failed": every whole-file encode lost its
+# subtitles. So: the finest tick, never coarser than 1/100000 s, with which
+# the whole film still fits in 31 bits. Up to 34 minutes that is FFmpeg's own
+# microsecond, and nothing is passed at all.
+SUBTITLE_TICKS_PER_SEC = (1000000, 500000, 250000, 125000, 100000)
+
+def subtitle_timebase_args(duration_sec):
+    """FFmpeg arguments that set the subtitle track's tick for a film of this
+    length (0 or None = not known, taken as four hours)."""
+    try:
+        dur = float(duration_sec or 0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur <= 0:
+        dur = 4 * 3600.0
+    ticks = SUBTITLE_TICKS_PER_SEC[-1]
+    for t in SUBTITLE_TICKS_PER_SEC:
+        if dur * t <= 0.95 * 2 ** 31:
+            ticks = t
+            break
+    return [] if ticks == 1000000 else ['-time_base:s', f'1/{ticks}']
 
 def _is_subtitle_duration_error(line):
     return 'application provided duration' in (line or '').lower()
@@ -4407,7 +4434,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
             for sidx in subtitle_indices:
                 cmd += ['-map', f'0:{sidx}']
             if subtitle_indices:
-                cmd += ['-c:s', ENCODING_CONFIG["SUBTITLE_CODEC"]] + SUBTITLE_TIMEBASE_ARGS
+                cmd += ['-c:s', ENCODING_CONFIG["SUBTITLE_CODEC"]] + subtitle_timebase_args(src_dur or dur_sec)
             cmd += ['-movflags', 'frag_keyframe+empty_moov+default_base_moof',
                     '-progress', 'pipe:1', out_path]
             prog_total = src_dur if src_dur > 0 else dur_sec
@@ -4941,7 +4968,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                            '-ac', ENCODING_CONFIG["AUDIO_CHANNELS"],
                            '-af', _r_af,
                            '-c:s', ENCODING_CONFIG["SUBTITLE_CODEC"]]
-                        + SUBTITLE_TIMEBASE_ARGS
+                        + subtitle_timebase_args(_r_total_sec)
                         + (SUBTITLE_CLAMP_ARGS if _r_si else [])
                         # -ss 0 on the output side: a subtitle line that began
                         # before the seek point arrives with a negative time,
@@ -5491,7 +5518,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                     '-ac', ENCODING_CONFIG["AUDIO_CHANNELS"], # Enforce 1 channel (Mono)
                     '-af', audio_filter, 
                     '-c:s', ENCODING_CONFIG["SUBTITLE_CODEC"], 
-                    *SUBTITLE_TIMEBASE_ARGS,
+                    *subtitle_timebase_args(total_sec),
                     # frag_keyframe writes each GOP as a self-contained fragment so the file
                     # remains readable even if the process is killed mid-encode.
                     '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
