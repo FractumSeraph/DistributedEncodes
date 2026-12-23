@@ -1644,7 +1644,7 @@ def _source_track_meta(job_id, source_type, source_url, stream_meta_json):
         meta = {}
     if not isinstance(meta, dict):
         meta = {}
-    if 'video_dur' in meta:
+    if meta.get('len_v') == TRACK_LENGTHS_VERSION:
         return meta
     if source_type == 'remote':
         src = build_download_url(job_id, 'remote', source_url)
@@ -1718,15 +1718,12 @@ def _duration_without_subtitle_overrun(data, fmt_dur):
         pass
     return fmt_dur
 
-def _stream_seconds(stream):
-    """Length of one stream in seconds: from the stream itself or, in
-    Matroska, from its DURATION tag. 0.0 when neither says."""
-    try:
-        val = float(stream.get('duration') or 0)
-    except (TypeError, ValueError):
-        val = 0.0
-    if val > 0:
-        return val
+def _stream_seconds(stream, matroska=False):
+    """Length of one stream in seconds, 0.0 when not known. In Matroska only
+    the stream's DURATION tag counts: the "duration" ffprobe prints there is
+    the whole file's (for a sound track that ends 11 s before the picture it
+    still reads as the picture's length), and a finished encode checked
+    against it would be refused as cut short."""
     for k, v in (stream.get('tags') or {}).items():
         if k.upper().startswith('DURATION'):
             parts = str(v).split(':')
@@ -1734,8 +1731,15 @@ def _stream_seconds(stream):
                 try:
                     return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
                 except ValueError:
-                    return 0.0
-    return 0.0
+                    break
+    if matroska:
+        return 0.0
+    try:
+        return max(0.0, float(stream.get('duration') or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+TRACK_LENGTHS_VERSION = 2
 
 def _probe_media(src, timeout=60):
     """ffprobe a local path or URL. Returns a dict with duration/stream layout,
@@ -1794,13 +1798,14 @@ def _probe_media(src, timeout=60):
         # container's duration is that of its longest stream, so it cannot
         # show that one of them was cut short in an encode.
         video_dur = audio_dur = 0.0
+        _mkv = any(x in str((data.get('format') or {}).get('format_name') or '') for x in ('matroska', 'webm'))
         for s in streams:
             if s.get('codec_type') == 'video' and not (s.get('disposition') or {}).get('attached_pic'):
-                video_dur = _stream_seconds(s)
+                video_dur = _stream_seconds(s, _mkv)
                 break
         for s in audio_streams:
             if s.get('index') == audio_index:
-                audio_dur = _stream_seconds(s)
+                audio_dur = _stream_seconds(s, _mkv)
                 break
         audio_start = None
         first_audio = next((s for s in streams if s.get('codec_type') == 'audio'), None)
@@ -1866,6 +1871,10 @@ def _stream_meta_json(probe):
             # known): what a finished encode's tracks are checked against.
             "video_dur": round(float(probe.get("video_dur") or 0), 3),
             "audio_dur": round(float(probe.get("audio_dur") or 0), 3),
+            # How the two lengths were measured. Version 1 (a few hours on
+            # 2026-12-23) took a Matroska sound track's length from a field
+            # that holds the whole file's; such lengths are not used.
+            "len_v": TRACK_LENGTHS_VERSION,
         })
     except (TypeError, ValueError):
         return None
@@ -2795,7 +2804,7 @@ def _track_length_problem(filepath, meta, tracks=('v:0', 'a:0')):
     lengths recorded for the source (stream_meta 'video_dur' / 'audio_dur').
     Returns a description of the first track that ends too early, or None
     when both are fine or nothing is known to compare with."""
-    if not isinstance(meta, dict):
+    if not isinstance(meta, dict) or meta.get('len_v') != TRACK_LENGTHS_VERSION:
         return None
     try:
         whole = float(meta.get('duration') or 0)
