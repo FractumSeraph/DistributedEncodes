@@ -49,7 +49,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 sys.path.append(os.getcwd())
 try:
@@ -64,6 +64,38 @@ COMPLETED_DIRECTORY = getattr(config, 'COMPLETED_DIRECTORY', './completed_media'
 SERVER_PORT         = getattr(config, 'SERVER_PORT', 5000)
 ADMIN_USER          = getattr(config, 'ADMIN_USER', 'admin')
 ADMIN_PASS          = getattr(config, 'ADMIN_PASS', '')
+SOURCE_DIRECTORY    = getattr(config, 'SOURCE_DIRECTORY', './source_media')
+REMOTE_SOURCE_URL   = getattr(config, 'REMOTE_SOURCE_URL', '')
+WORKER_SECRET       = getattr(config, 'WORKER_SECRET', '')
+
+TEXT_SUBTITLES = ('subrip', 'ass', 'webvtt', 'mov_text', 'text', 'srt', 'ssa')    # as in the manager
+
+
+def source_has_text_subtitles(job_id, source_type, source_url):
+    """Ask the source itself whether it has text subtitles: True, False, or
+    None when it cannot be read. For jobs whose layout the manager never
+    stored (it stores one only for sources it probed itself)."""
+    cmd = ['ffprobe', '-v', 'error']
+    if source_type == 'remote':
+        base = source_url or REMOTE_SOURCE_URL
+        if not base:
+            return None
+        src = urljoin(base, quote(job_id))
+        if WORKER_SECRET:
+            cmd += ['-headers', f'X-Worker-Token: {WORKER_SECRET}\r\n']
+    else:
+        src = os.path.join(SOURCE_DIRECTORY, job_id.replace('/', os.sep))
+        if not os.path.isfile(src):
+            return None
+    cmd += ['-select_streams', 's', '-show_entries', 'stream=codec_name', '-of', 'json', src]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        streams = json.loads(res.stdout or '{}').get('streams')
+        if res.returncode != 0 or streams is None:
+            return None
+    except Exception:
+        return None
+    return any(str(st.get('codec_name') or '').lower() in TEXT_SUBTITLES for st in streams)
 
 
 def probe_streams(path):
@@ -130,7 +162,8 @@ def subtitle_timing_problems(path):
 
 def load_jobs():
     """{output path relative to COMPLETED_DIRECTORY: (job id, status, source has
-    audio, source has text subtitles, source seconds)}; None where not known.
+    audio, source has text subtitles, source seconds, source type, source
+    URL)}; None where not known.
     Reads the live database read-only (the RAM copy when the manager uses one)."""
     path = os.path.abspath(DB_FILE)
     ram = os.path.join('/dev/shm', os.path.basename(DB_FILE))
@@ -142,8 +175,8 @@ def load_jobs():
     conn = sqlite3.connect('file:' + quote(path) + '?mode=ro', uri=True, timeout=60)
     jobs = {}
     try:
-        for job_id, status, meta, src_dur in conn.execute(
-                "SELECT id, status, stream_meta, source_duration_sec FROM jobs "
+        for job_id, status, meta, src_dur, src_type, src_url in conn.execute(
+                "SELECT id, status, stream_meta, source_duration_sec, source_type, source_url FROM jobs "
                 "WHERE id NOT GLOB 'HISTORY_[0-9]*'"):
             has_audio = has_subs = None
             try:
@@ -157,7 +190,8 @@ def load_jobs():
                 src_dur = float(src_dur or 0) or None
             except (TypeError, ValueError):
                 src_dur = None
-            jobs[os.path.splitext(job_id)[0] + '.mp4'] = (job_id, status, has_audio, has_subs, src_dur)
+            jobs[os.path.splitext(job_id)[0] + '.mp4'] = (job_id, status, has_audio, has_subs, src_dur,
+                                                          src_type, src_url)
     finally:
         conn.close()
     return jobs
@@ -192,6 +226,9 @@ def main():
                     help="With --requeue: also re-encode files whose picture and sound differ in length.")
     ap.add_argument('--include-unknown', action='store_true',
                     help="With --requeue: also re-encode silent files whose source is not known to have audio.")
+    ap.add_argument('--no-source-check', action='store_true',
+                    help="Do not read a source to learn whether it has subtitles when the manager "
+                         "stored no layout for the job (the check is then quicker and judges fewer files).")
     ap.add_argument('--manager-url', default=f"http://127.0.0.1:{SERVER_PORT}",
                     help="Where the manager listens on this machine (default: http://127.0.0.1:<SERVER_PORT>).")
     args = ap.parse_args()
@@ -210,11 +247,12 @@ def main():
     print(f"[*] Checking {len(files)} file(s) under {root} ...\n")
 
     defective, unknown, nosubs, subtime, mismatch, unreadable, no_job = [], [], [], [], [], [], 0
+    asked = unanswered = 0
     for n, path in enumerate(files, 1):
         if n % 250 == 0:
             print(f"    ... {n}/{len(files)}", flush=True)
         rel = os.path.relpath(path, root).replace(os.sep, '/')
-        job_id, status, src_audio, src_subs, src_dur = jobs.get(rel, (None, None, None, None, None))
+        job_id, status, src_audio, src_subs, src_dur, src_type, src_url = jobs.get(rel, (None,) * 7)
         if job_id is None:
             no_job += 1
         res = probe_streams(path)
@@ -222,6 +260,14 @@ def main():
             unreadable.append(rel)
             continue
         video, audio, subs, vdur, adur = res
+        if subs == 0 and src_subs is None and job_id and not args.no_source_check:
+            # The manager stored no layout for this job (a whole-file job a
+            # worker probed for itself), so nothing says whether the missing
+            # subtitles are a fault. Ask the source.
+            asked += 1
+            src_subs = source_has_text_subtitles(job_id, src_type, src_url)
+            if src_subs is None:
+                unanswered += 1
         if subs == 0 and src_subs:
             nosubs.append((rel, job_id, status, "no subtitles (the source has text subtitles)"))
         elif subs:
@@ -265,6 +311,9 @@ def main():
         for rel in unreadable:
             print(f"  - {rel}")
         print()
+    if asked:
+        print(f"{asked} file(s) without subtitles had no stored source layout; their sources were "
+              f"asked ({unanswered} could not be read, so those are not judged).")
     print(f"Checked {len(files)} file(s); {no_job} have no job in the database.")
 
     if not args.requeue:
