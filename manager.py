@@ -3050,7 +3050,11 @@ def _build_audio_from_slices(job_id, ranges, stream_meta, src_duration, out_path
     for st in sorted(k for k in expected if k != 0):
         cmd += ['-map', f'0:{st}']
     if n_subs:
-        cmd += ['-c:s', _AUDIO_TRACK_ENC["subtitle_codec"]]
+        # -time_base:s: a millisecond tick for the subtitle track. With FFmpeg's
+        # default (a microsecond) two lines more than 35 minutes apart do not
+        # fit in an mp4, and every later line lands at the wrong time (the
+        # worker does the same, see SUBTITLE_TIMEBASE_ARGS there).
+        cmd += ['-c:s', _AUDIO_TRACK_ENC["subtitle_codec"], '-time_base:s', '1/1000']
     cmd += ['-movflags', 'frag_keyframe+empty_moov+default_base_moof', out_path]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)

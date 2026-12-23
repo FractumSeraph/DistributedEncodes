@@ -224,7 +224,7 @@ except ImportError as _e:
 DEFAULT_MANAGER_URL = "https://encode.fractumseraph.net/"
 DEFAULT_USERNAME = "Anonymous"
 DEFAULT_WORKERNAME = f"Node-{int(time.time())}"
-WORKER_VERSION = "3.22.0"
+WORKER_VERSION = "3.23.0"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
@@ -1225,6 +1225,17 @@ def log(worker_id, message, level="INFO"):
 # so ordinary files are written exactly as before.
 SUBTITLE_CLAMP_ARGS = ['-bsf:s', 'setts=duration=if(eq(NEXT_PTS\\,NOPTS)\\,min(DURATION\\,10/TB)'
                                  '\\,min(DURATION\\,NEXT_PTS-PTS))']
+
+# An mp4 stores the time from one subtitle sample to the next as a 31-bit
+# number of ticks, and FFmpeg's tick for a text subtitle track is one
+# microsecond. Two lines more than 35 minutes 47 seconds apart (the rule in a
+# "forced" track, which only translates the odd foreign sentence) do not fit:
+# FFmpeg then moved every later line of that track to just after the line
+# before the gap ("Packet duration ... is out of range"), or, writing a
+# fragmented file, stopped with the assertion "next_dts <= 0x7fffffff", after
+# which the film was encoded without any subtitles. With a millisecond tick
+# the limit is 24 days. Works the same on FFmpeg 6, 8 and 9.
+SUBTITLE_TIMEBASE_ARGS = ['-time_base:s', '1/1000']
 
 def _is_subtitle_duration_error(line):
     return 'application provided duration' in (line or '').lower()
@@ -4396,7 +4407,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
             for sidx in subtitle_indices:
                 cmd += ['-map', f'0:{sidx}']
             if subtitle_indices:
-                cmd += ['-c:s', ENCODING_CONFIG["SUBTITLE_CODEC"]]
+                cmd += ['-c:s', ENCODING_CONFIG["SUBTITLE_CODEC"]] + SUBTITLE_TIMEBASE_ARGS
             cmd += ['-movflags', 'frag_keyframe+empty_moov+default_base_moof',
                     '-progress', 'pipe:1', out_path]
             prog_total = src_dur if src_dur > 0 else dur_sec
@@ -4930,6 +4941,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                            '-ac', ENCODING_CONFIG["AUDIO_CHANNELS"],
                            '-af', _r_af,
                            '-c:s', ENCODING_CONFIG["SUBTITLE_CODEC"]]
+                        + SUBTITLE_TIMEBASE_ARGS
                         + (SUBTITLE_CLAMP_ARGS if _r_si else [])
                         # -ss 0 on the output side: a subtitle line that began
                         # before the seek point arrives with a negative time,
@@ -5479,6 +5491,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                     '-ac', ENCODING_CONFIG["AUDIO_CHANNELS"], # Enforce 1 channel (Mono)
                     '-af', audio_filter, 
                     '-c:s', ENCODING_CONFIG["SUBTITLE_CODEC"], 
+                    *SUBTITLE_TIMEBASE_ARGS,
                     # frag_keyframe writes each GOP as a self-contained fragment so the file
                     # remains readable even if the process is killed mid-encode.
                     '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
