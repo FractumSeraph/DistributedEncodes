@@ -153,7 +153,7 @@ def subtitle_timing_problems(path):
             order.append(idx)
         prev = last.get(idx)
         # size > 2: a line of text (a 2-byte sample only ends the line before it).
-        if prev is not None and size > 2 and 0 < pts - prev < 0.0000015:
+        if prev is not None and size > 2 and 0 < pts - prev < 0.000015:     # 1.5 ticks of the coarsest tick used
             first, count = bad.get(idx, (pts, 0))
             bad[idx] = (first, count + 1)
         last[idx] = pts
