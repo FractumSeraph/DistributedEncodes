@@ -12,7 +12,11 @@ manager's upload check did not catch at the time:
     but also a source whose sound simply outlasts its picture). Listed
     separately as LENGTH MISMATCH, to be checked by hand;
   - no subtitles although the source has text subtitles (lost by a resumed
-    encode before 3.21.0, or dropped after a muxer error). Listed separately.
+    encode before 3.21.0, or dropped after a muxer error). Listed separately;
+  - subtitle lines at the wrong time: before worker 3.23.0, two lines of one
+    track more than about 36 minutes apart (usual in a "forced" track) made
+    FFmpeg move every later line of that track to just after the earlier one.
+    Listed as SUBTITLE TIMING, with the track and the time it goes wrong.
 
 Run from the same directory as config.py (like the other utility scripts):
 
@@ -26,8 +30,8 @@ or when it is more than 3 seconds longer than its source. A file with no audio w
 source is not known to have audio (a silent film, or a job from before that
 information was stored) is listed separately as UNKNOWN and is only re-queued
 with --include-unknown. Files without subtitles are listed as SUBTITLES MISSING
-(--include-subtitles), files whose picture and sound differ by more than 3
-seconds as LENGTH MISMATCH (--include-mismatch).
+(--include-subtitles, which also covers SUBTITLE TIMING), files whose picture
+and sound differ by more than 3 seconds as LENGTH MISMATCH (--include-mismatch).
 
 Only files that are present are checked. Outputs that were moved off the
 server are not looked at.
@@ -92,6 +96,38 @@ def probe_streams(path):
     return video, audio, subs, _len('video'), _len('audio')
 
 
+def subtitle_timing_problems(path):
+    """[(subtitle track number from 1, seconds where it goes wrong, lines
+    affected)] for tracks whose lines were pushed together by the muxer: a
+    line that starts one tick after the sample before it. That is what FFmpeg
+    writes when the real gap did not fit ("Packet duration ... out of range"),
+    and nothing else produces it. Empty when the file is fine or unreadable."""
+    cmd = ['ffprobe', '-v', 'error', '-select_streams', 's',
+           '-show_entries', 'packet=stream_index,pts_time,size', '-of', 'csv=p=0', path]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except Exception:
+        return []
+    last, bad, order = {}, {}, []
+    for line in res.stdout.splitlines():
+        parts = line.split(',')
+        if len(parts) < 3:
+            continue
+        try:
+            idx, pts, size = int(parts[0]), float(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        if idx not in order:
+            order.append(idx)
+        prev = last.get(idx)
+        # size > 2: a line of text (a 2-byte sample only ends the line before it).
+        if prev is not None and size > 2 and 0 < pts - prev < 0.0000015:
+            first, count = bad.get(idx, (pts, 0))
+            bad[idx] = (first, count + 1)
+        last[idx] = pts
+    return [(order.index(idx) + 1, first, count) for idx, (first, count) in sorted(bad.items())]
+
+
 def load_jobs():
     """{output path relative to COMPLETED_DIRECTORY: (job id, status, source has
     audio, source has text subtitles, source seconds)}; None where not known.
@@ -150,7 +186,8 @@ def main():
     ap.add_argument('--requeue', action='store_true',
                     help="Re-encode the DEFECTIVE ones: the running manager deletes the output and queues the job.")
     ap.add_argument('--include-subtitles', action='store_true',
-                    help="With --requeue: also re-encode files that have no subtitles although the source has.")
+                    help="With --requeue: also re-encode files that have no subtitles although the source has, "
+                         "and files with subtitle lines at the wrong time.")
     ap.add_argument('--include-mismatch', action='store_true',
                     help="With --requeue: also re-encode files whose picture and sound differ in length.")
     ap.add_argument('--include-unknown', action='store_true',
@@ -172,7 +209,7 @@ def main():
     files.sort()
     print(f"[*] Checking {len(files)} file(s) under {root} ...\n")
 
-    defective, unknown, nosubs, mismatch, unreadable, no_job = [], [], [], [], [], 0
+    defective, unknown, nosubs, subtime, mismatch, unreadable, no_job = [], [], [], [], [], [], 0
     for n, path in enumerate(files, 1):
         if n % 250 == 0:
             print(f"    ... {n}/{len(files)}", flush=True)
@@ -187,6 +224,11 @@ def main():
         video, audio, subs, vdur, adur = res
         if subs == 0 and src_subs:
             nosubs.append((rel, job_id, status, "no subtitles (the source has text subtitles)"))
+        elif subs:
+            for track, at, count in subtitle_timing_problems(path):
+                subtime.append((rel, job_id, status,
+                                f"subtitle track {track}: {count} line(s) after "
+                                f"{int(at // 3600)}:{int(at % 3600 // 60):02d}:{int(at % 60):02d} are at the wrong time"))
         if video == 0 or (video == 1 and vdur <= 0 and adur > 0):
             defective.append((rel, job_id, status, "no picture (no video track, or an empty one)"))
         elif video == 1 and src_dur and max(vdur, adur) > src_dur + 3.0:
@@ -215,6 +257,7 @@ def main():
 
     show("DEFECTIVE", defective)
     show("SUBTITLES MISSING", nosubs)
+    show("SUBTITLE TIMING (lines of a track moved to the wrong time)", subtime)
     show("LENGTH MISMATCH (picture and sound differ; check one by hand before re-encoding)", mismatch)
     show("UNKNOWN (silent, source not known to have audio)", unknown)
     if unreadable:
@@ -225,12 +268,12 @@ def main():
     print(f"Checked {len(files)} file(s); {no_job} have no job in the database.")
 
     if not args.requeue:
-        if defective or unknown or nosubs or mismatch:
+        if defective or unknown or nosubs or subtime or mismatch:
             print("\nNothing was changed. Run again with --requeue to re-encode the DEFECTIVE ones.")
         return
 
     targets = (defective + (unknown if args.include_unknown else [])
-               + (nosubs if args.include_subtitles else [])
+               + (nosubs + subtime if args.include_subtitles else [])
                + (mismatch if args.include_mismatch else []))
     targets = list({t[1]: t for t in targets}.values())      # a file can be in two lists
     targets = [t for t in targets if t[1] and t[2] == 'completed']

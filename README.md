@@ -585,6 +585,7 @@ python3 find_silent.py --requeue    # also re-encode the defective ones
 |---|---|---|
 | **DEFECTIVE** | No picture, no audio although the source has it, the video muxed twice, or the file is more than 3 seconds longer than its source (a stopped and resumed whole-file encode from a worker before 3.21.0). | `--requeue` |
 | **SUBTITLES MISSING** | No subtitles although the source has text subtitles (lost by a resumed encode before 3.21.0, or dropped after a muxer error). | `--requeue --include-subtitles` |
+| **SUBTITLE TIMING** | Lines of a subtitle track are at the wrong time. Before worker 3.23.0, two lines of one track more than about 36 minutes apart (usual in a *forced* track) made FFmpeg move every later line of that track to just after the earlier one. | `--requeue --include-subtitles` |
 | **LENGTH MISMATCH** | Picture and sound differ by more than 3 seconds. This can be a short video chunk, but also a source whose sound outlasts its picture, so check one by hand first. | `--requeue --include-mismatch` |
 | **UNKNOWN** | Silent, and the source is not known to have audio (a silent film, or an old job). | `--requeue --include-unknown` |
 
