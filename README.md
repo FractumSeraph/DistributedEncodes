@@ -634,6 +634,7 @@ The two report-only checks can be started and read through the admin API
 curl -u admin:PASS -H 'Content-Type: application/json' -d '{"task":"watermarks","match":"x264-OFT"}' https://HOST/api/maintenance
 curl -u admin:PASS 'https://HOST/api/maintenance?task=watermarks'          # running? and the end of the output
 curl -u admin:PASS 'https://HOST/api/maintenance/file?name=watermarked.csv'
+curl -u admin:PASS 'https://HOST/api/maintenance/file?name=maintenance_defects.log'   # a check's whole output
 ```
 `task` is `watermarks` (`find_watermarked.py`) or `defects` (`find_silent.py`).
 Only these scripts can be started this way, always without `--requeue`, one run
