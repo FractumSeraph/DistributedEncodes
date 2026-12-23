@@ -1634,6 +1634,36 @@ def _get_or_probe_source_duration(job_id, source_type, source_url, cached_dur):
                 conn.close()
     return dur
 
+def _source_track_meta(job_id, source_type, source_url, stream_meta_json):
+    """The job's stream layout as a dict, with the lengths of the source's
+    picture and sound ('video_dur', 'audio_dur'). Layouts stored before those
+    were recorded are completed by probing the source once (and saved)."""
+    try:
+        meta = json.loads(stream_meta_json) if stream_meta_json else {}
+    except (TypeError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    if 'video_dur' in meta:
+        return meta
+    if source_type == 'remote':
+        src = build_download_url(job_id, 'remote', source_url)
+    else:
+        src = os.path.join(SOURCE_DIRECTORY, job_id.replace('/', os.sep))
+        if not os.path.isfile(src):
+            return meta
+    fresh = _stream_meta_json(_probe_media(src, timeout=60)) if src else None
+    if not fresh:
+        return meta
+    with db_lock:
+        conn = db_handler.get_connection()
+        try:
+            conn.execute("UPDATE jobs SET stream_meta=? WHERE id=?", (fresh, job_id))
+            conn.commit()
+        finally:
+            conn.close()
+    return json.loads(fresh)
+
 def _parse_rate(rate_str):
     """Parse an ffprobe frame-rate fraction like '24000/1001' into a float."""
     try:
@@ -1688,6 +1718,25 @@ def _duration_without_subtitle_overrun(data, fmt_dur):
         pass
     return fmt_dur
 
+def _stream_seconds(stream):
+    """Length of one stream in seconds: from the stream itself or, in
+    Matroska, from its DURATION tag. 0.0 when neither says."""
+    try:
+        val = float(stream.get('duration') or 0)
+    except (TypeError, ValueError):
+        val = 0.0
+    if val > 0:
+        return val
+    for k, v in (stream.get('tags') or {}).items():
+        if k.upper().startswith('DURATION'):
+            parts = str(v).split(':')
+            if len(parts) == 3:
+                try:
+                    return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+                except ValueError:
+                    return 0.0
+    return 0.0
+
 def _probe_media(src, timeout=60):
     """ffprobe a local path or URL. Returns a dict with duration/stream layout,
     or None on failure."""
@@ -1741,6 +1790,18 @@ def _probe_media(src, timeout=60):
                     and s.get('codec_name', '').lower() in sub_codecs):
                 subtitle_indices.append(s.get('index'))
                 subtitle_codecs.append(s.get('codec_name', '').lower())
+        # How long the picture and the chosen sound track themselves are. The
+        # container's duration is that of its longest stream, so it cannot
+        # show that one of them was cut short in an encode.
+        video_dur = audio_dur = 0.0
+        for s in streams:
+            if s.get('codec_type') == 'video' and not (s.get('disposition') or {}).get('attached_pic'):
+                video_dur = _stream_seconds(s)
+                break
+        for s in audio_streams:
+            if s.get('index') == audio_index:
+                audio_dur = _stream_seconds(s)
+                break
         audio_start = None
         first_audio = next((s for s in streams if s.get('codec_type') == 'audio'), None)
         if first_audio is not None:
@@ -1772,6 +1833,7 @@ def _probe_media(src, timeout=60):
             "audio_index": audio_index, "audio_channels": audio_channels,
             "subtitle_indices": subtitle_indices,
             "audio_codec": audio_codec, "subtitle_codecs": subtitle_codecs,
+            "video_dur": video_dur, "audio_dur": audio_dur,
         }
     except Exception:
         return None
@@ -1800,6 +1862,10 @@ def _stream_meta_json(probe):
             "format_start": probe.get("format_start") or 0,
             "audio_codec": probe.get("audio_codec"),
             "subtitle_codecs": probe.get("subtitle_codecs") or [],
+            # Lengths of the picture and of the chosen sound track (0 = not
+            # known): what a finished encode's tracks are checked against.
+            "video_dur": round(float(probe.get("video_dur") or 0), 3),
+            "audio_dur": round(float(probe.get("audio_dur") or 0), 3),
         })
     except (TypeError, ValueError):
         return None
@@ -2713,8 +2779,50 @@ def _assign_pending_chunk(worker_id, folder_filter, max_size_mb, video_only=Fals
 def _video_stream_duration(filepath):
     """Length in seconds of a file's video track (not of the whole file), or
     None when it cannot be read."""
+    return _track_end(filepath, 'v:0')
+
+# A finished track may end this much before its source track and still pass.
+# Real differences are a frame or two; a cut-off encode is short by far more.
+TRACK_SHORT_TOLERANCE_SEC = 5.0
+# A job whose encode keeps coming out short is accepted, with a warning, on
+# its third try: the source itself may be damaged, and the film must not be
+# stuck for ever. (In memory only: a restart gives a job its tries back.)
+TRACK_SHORT_MAX_REJECTS = 2
+_TRACK_SHORT_REJECTS = {}
+
+def _track_length_problem(filepath, meta, tracks=('v:0', 'a:0')):
+    """Compare the ends of a finished file's picture and sound with the
+    lengths recorded for the source (stream_meta 'video_dur' / 'audio_dur').
+    Returns a description of the first track that ends too early, or None
+    when both are fine or nothing is known to compare with."""
+    if not isinstance(meta, dict):
+        return None
     try:
-        res = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+        whole = float(meta.get('duration') or 0)
+    except (TypeError, ValueError):
+        whole = 0.0
+    for selector, key, name in (('v:0', 'video_dur', 'picture'), ('a:0', 'audio_dur', 'sound')):
+        if selector not in tracks:
+            continue
+        try:
+            ref = float(meta.get(key) or 0)
+        except (TypeError, ValueError):
+            ref = 0.0
+        # A length that disagrees wildly with the container's is a bad tag.
+        if ref <= 0 or (whole > 0 and not (0.5 * whole <= ref <= whole + 5.0)):
+            continue
+        end = _track_end(filepath, selector)
+        if end is None:
+            continue                 # no such track, or unreadable: other checks decide
+        if end < ref - TRACK_SHORT_TOLERANCE_SEC:
+            return f"the {name} ends {ref - end:.0f}s early ({end:.0f}s of {ref:.0f}s)"
+    return None
+
+def _track_end(filepath, selector):
+    """Where a track of a file ends, in seconds (the end of its last packet),
+    or None when there is no such track or it cannot be read."""
+    try:
+        res = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', selector,
                               '-show_entries', 'packet=pts_time,duration_time', '-of', 'csv=p=0', filepath],
                              capture_output=True, text=True, timeout=300)
         last = 0.0
@@ -2814,7 +2922,11 @@ def _verify_chunk(filepath, kind, expected_dur, is_last):
                 return False, "Invalid Codec (Not AV1)"
             if int(video[0].get('height', 0)) != 480:
                 return False, "Invalid Height"
-            tolerance = max(10.0, expected_dur * 0.10) if is_last else max(2.0, expected_dur * 0.05)
+            # Every chunk but the last is planned on the frame grid and comes
+            # out within a frame of its length. 5% let a five-minute chunk
+            # lose 15 seconds unnoticed, and everything after it then played
+            # that much early against the sound.
+            tolerance = max(10.0, expected_dur * 0.10) if is_last else max(2.0, expected_dur * 0.005)
             if _video_packet_count(filepath) == 0:
                 return False, "Empty video chunk (no frames)"
             if dur is None:
@@ -3514,8 +3626,16 @@ def _assemble_job(job_id):
         # (each may be off by a few seconds and still pass its own check)
         # shows only in the video track: everything after it plays early.
         _vdur = _video_stream_duration(out_tmp)
-        if src_dur and _vdur and src_dur - _vdur > 2.0:
-            _vw = f"VIDEO SHORTER THAN SOURCE ({_vdur:.1f}s vs {src_dur:.1f}s): picture and sound may drift"
+        # Against the source picture's own length when that is known: the
+        # container's duration is often a few seconds longer (its sound or a
+        # subtitle line outlasts the picture), which is not a fault.
+        _vref = src_dur
+        try:
+            _vref = float(json.loads(jrow['stream_meta'] or '{}').get('video_dur') or 0) or src_dur
+        except (TypeError, ValueError, AttributeError):
+            _vref = src_dur
+        if _vref and _vdur and _vref - _vdur > 2.0:
+            _vw = f"VIDEO SHORTER THAN SOURCE ({_vdur:.1f}s vs {_vref:.1f}s): picture and sound may drift"
             warn = f"{warn} | {_vw}" if warn else _vw
 
         new_filename = os.path.splitext(job_id)[0] + ".mp4"
@@ -5081,7 +5201,7 @@ def upload_chunk():
             c.execute("SELECT status, duration_sec FROM chunks WHERE job_id=? AND kind=? AND chunk_index=?",
                       (job_id, kind, chunk_index))
             crow = c.fetchone()
-            c.execute("SELECT status, audio_mode FROM jobs WHERE id=?", (job_id,))
+            c.execute("SELECT status, audio_mode, stream_meta FROM jobs WHERE id=?", (job_id,))
             jrow = c.fetchone()
             c.execute("SELECT COALESCE(MAX(chunk_index), -1) FROM chunks WHERE job_id=? AND kind='video'", (job_id,))
             max_video_index = c.fetchone()[0]
@@ -5101,6 +5221,17 @@ def upload_chunk():
     # Only the highest-indexed video chunk runs to EOF, so only its duration is fuzzier
     is_last = (kind == 'video' and chunk_index == max_video_index)
     is_valid, reason = _verify_chunk(temp_path, kind, float(crow['duration_sec'] or 0), is_last)
+    if is_valid and kind == 'audio':
+        # A sound track cut off by an interrupted source read could be up to
+        # 5% short and pass the check above. Hold it to the source's own
+        # sound track when its length is known.
+        try:
+            _ameta = json.loads(jrow['stream_meta'] or '{}')
+        except (TypeError, ValueError):
+            _ameta = {}
+        _short = _track_length_problem(temp_path, _ameta, tracks=('a:0',))
+        if _short:
+            is_valid, reason = False, f"Truncated audio: {_short}"
     if not is_valid:
         try: os.remove(temp_path)
         except OSError: pass
@@ -5274,6 +5405,25 @@ def upload_result():
                     is_valid = False
                     reason = f"Truncated encode ({verified_dur:.0f}s vs source {src_dur:.0f}s)"
 
+        # The check above sees the file's length, which is that of its longest
+        # track: a picture that stops minutes before the sound (or the other
+        # way round) passed it. Compare each track with the source's.
+        _short_warn = None
+        if is_valid:
+            _short = _track_length_problem(
+                temp_path, _source_track_meta(job_id, _src_type, _src_url, jrow[5] if len(jrow) > 5 else None))
+            if not _short:
+                _TRACK_SHORT_REJECTS.pop(job_id, None)
+            elif _TRACK_SHORT_REJECTS.get(job_id, 0) >= TRACK_SHORT_MAX_REJECTS:
+                _TRACK_SHORT_REJECTS.pop(job_id, None)
+                _short_warn = f"CUT SHORT: {_short}"
+                log_event("WARN", f"Accepted although {_short}: it came out like this "
+                                  f"{TRACK_SHORT_MAX_REJECTS + 1} times, so the source may be damaged.", job_id)
+            else:
+                _TRACK_SHORT_REJECTS[job_id] = _TRACK_SHORT_REJECTS.get(job_id, 0) + 1
+                is_valid = False
+                reason = f"Truncated encode: {_short}"
+
         if not is_valid:
             log_event("WARN", f"Security: Upload rejected ({reason})", job_id)
             os.remove(temp_path)
@@ -5310,6 +5460,9 @@ def upload_result():
                 prev = c.fetchone()
                 c.execute("UPDATE jobs SET status='completed', progress=100, worker_id=?, last_updated=?, duration=? WHERE id=? AND COALESCE(chunked,0)=0",
                     (worker_id, datetime.now(), duration, job_id))
+                if c.rowcount == 1 and _short_warn:
+                    conn.execute("UPDATE jobs SET warnings = COALESCE(warnings || ' | ', '') || ? WHERE id=?",
+                                 (_short_warn, job_id))
                 # FractumCoin credit: minutes come from ffprobe of the delivered
                 # file, not the worker's claim. A re-upload to an already
                 # completed job (stale worker) earns nothing twice, and the
@@ -6768,7 +6921,8 @@ _MAINT_TASKS = {
     'watermarks': {'script': 'find_watermarked.py', 'match': True},
     'defects':    {'script': 'find_silent.py',      'match': False},
 }
-_MAINT_FILES = ('watermarked.csv', 'watermark_scan.json')
+_MAINT_FILES = ('watermarked.csv', 'watermark_scan.json',
+                'maintenance_watermarks.log', 'maintenance_defects.log')    # the logs in full
 _MAINT_PREVIEWS = 'watermark_previews'
 _maint_lock = threading.Lock()
 _maint_procs = {}        # task -> Popen started by this process
