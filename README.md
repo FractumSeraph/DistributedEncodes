@@ -637,6 +637,9 @@ curl -u admin:PASS 'https://HOST/api/maintenance/file?name=watermarked.csv'
 curl -u admin:PASS 'https://HOST/api/maintenance/file?name=maintenance_defects.log'   # a check's whole output
 ```
 `task` is `watermarks` (`find_watermarked.py`) or `defects` (`find_silent.py`).
+For `defects`, `match` checks only the files whose path contains the text (several
+texts separated by `|`) and lists each of them with what was found, faulty or not:
+the quick way to look at a few films after a re-encode.
 Only these scripts can be started this way, always without `--requeue`, one run
 of each at a time. Re-queueing stays a separate admin action.
 
