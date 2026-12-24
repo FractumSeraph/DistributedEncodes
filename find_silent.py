@@ -47,6 +47,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import quote, urljoin
@@ -160,6 +161,25 @@ def subtitle_timing_problems(path):
     return [(order.index(idx) + 1, first, count) for idx, (first, count) in sorted(bad.items())]
 
 
+def subtitle_line_counts(path):
+    """Lines of text in each subtitle track of a file, in track order."""
+    cmd = ['ffprobe', '-v', 'error', '-select_streams', 's',
+           '-show_entries', 'packet=stream_index,size', '-of', 'csv=p=0', path]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except Exception:
+        return []
+    counts = {}
+    for line in res.stdout.splitlines():
+        parts = line.split(',')
+        try:
+            idx, size = int(parts[0]), int(parts[1])
+        except (ValueError, IndexError):
+            continue
+        counts[idx] = counts.get(idx, 0) + (1 if size > 2 else 0)
+    return [counts[k] for k in sorted(counts)]
+
+
 def load_jobs():
     """{output path relative to COMPLETED_DIRECTORY: (job id, status, source has
     audio, source has text subtitles, source seconds, source type, source
@@ -226,6 +246,10 @@ def main():
                     help="With --requeue: also re-encode files whose picture and sound differ in length.")
     ap.add_argument('--include-unknown', action='store_true',
                     help="With --requeue: also re-encode silent files whose source is not known to have audio.")
+    ap.add_argument('--match', default='',
+                    help="Only files whose path contains this text (case ignored); several texts "
+                         "separated by | check the files that contain any of them. Each checked "
+                         "file is then listed with what was found in it, faulty or not.")
     ap.add_argument('--no-source-check', action='store_true',
                     help="Do not read a source to learn whether it has subtitles when the manager "
                          "stored no layout for the job (the check is then quicker and judges fewer files).")
@@ -244,6 +268,10 @@ def main():
         dirs[:] = [d for d in dirs if d != '_replaced']     # old outputs set aside by the manager
         files += [os.path.join(folder, n) for n in names if n.lower().endswith('.mp4')]
     files.sort()
+    wanted = [w.strip().lower() for w in args.match.split('|') if w.strip()]
+    if wanted:
+        files = [f for f in files
+                 if any(w in os.path.relpath(f, root).replace(os.sep, '/').lower() for w in wanted)]
     print(f"[*] Checking {len(files)} file(s) under {root} ...\n")
 
     defective, unknown, nosubs, subtime, mismatch, unreadable, no_job = [], [], [], [], [], [], 0
@@ -260,6 +288,12 @@ def main():
             unreadable.append(rel)
             continue
         video, audio, subs, vdur, adur = res
+        if wanted:
+            lines = subtitle_line_counts(path) if subs else []
+            print(f"  = {rel}: picture {vdur:.0f}s, sound {adur:.0f}s, "
+                  + (f"{subs} subtitle track(s) with {', '.join(str(c) for c in lines) or '?'} line(s)"
+                     if subs else "no subtitles")
+                  + f", written {time.strftime('%Y-%m-%d %H:%M', time.localtime(os.path.getmtime(path)))}")
         if subs == 0 and src_subs is None and job_id and not args.no_source_check:
             # The manager stored no layout for this job (a whole-file job a
             # worker probed for itself), so nothing says whether the missing

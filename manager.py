@@ -6947,7 +6947,7 @@ def admin_action():
 # and options listed here can be run; re-queueing stays a separate admin action.
 _MAINT_TASKS = {
     'watermarks': {'script': 'find_watermarked.py', 'match': True},
-    'defects':    {'script': 'find_silent.py',      'match': False},
+    'defects':    {'script': 'find_silent.py',      'match': True},
 }
 _MAINT_FILES = ('watermarked.csv', 'watermark_scan.json',
                 'maintenance_watermarks.log', 'maintenance_defects.log')    # the logs in full
@@ -6991,7 +6991,7 @@ def api_maintenance():
         if not os.path.isfile(spec['script']):
             return jsonify({"status": "error", "message": f"{spec['script']} is not next to the manager"}), 400
         cmd = [sys.executable, spec['script']]
-        match = str(data.get('match') or '')[:200]
+        match = str(data.get('match') or '')[:4000]
         if spec['match'] and match:
             cmd += ['--match', match]
         with _maint_lock:
