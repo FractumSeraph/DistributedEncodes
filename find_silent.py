@@ -133,8 +133,11 @@ def subtitle_timing_problems(path):
     """[(subtitle track number from 1, seconds where it goes wrong, lines
     affected)] for tracks whose lines were pushed together by the muxer: a
     line that starts one tick after the sample before it. That is what FFmpeg
-    writes when the real gap did not fit ("Packet duration ... out of range"),
-    and nothing else produces it. Empty when the file is fine or unreadable."""
+    writes when the real gap did not fit ("Packet duration ... out of range").
+    Only a line that follows the empty sample ending the line before it counts:
+    a line one tick after another line of text is two lines the source shows
+    at the same moment (or the same line twice), which is how the source is
+    and comes back in every re-encode. Empty when the file is fine or unreadable."""
     cmd = ['ffprobe', '-v', 'error', '-select_streams', 's',
            '-show_entries', 'packet=stream_index,pts_time,size', '-of', 'csv=p=0', path]
     try:
@@ -152,12 +155,13 @@ def subtitle_timing_problems(path):
             continue
         if idx not in order:
             order.append(idx)
-        prev = last.get(idx)
+        prev, prev_size = last.get(idx, (None, 0))
         # size > 2: a line of text (a 2-byte sample only ends the line before it).
-        if prev is not None and size > 2 and 0 < pts - prev < 0.000015:     # 1.5 ticks of the coarsest tick used
+        if (prev is not None and size > 2 and prev_size <= 2
+                and 0 < pts - prev < 0.000015):                     # 1.5 ticks of the coarsest tick used
             first, count = bad.get(idx, (pts, 0))
             bad[idx] = (first, count + 1)
-        last[idx] = pts
+        last[idx] = (pts, size)
     return [(order.index(idx) + 1, first, count) for idx, (first, count) in sorted(bad.items())]
 
 
