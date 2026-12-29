@@ -224,7 +224,7 @@ except ImportError as _e:
 DEFAULT_MANAGER_URL = "https://encode.fractumseraph.net/"
 DEFAULT_USERNAME = "Anonymous"
 DEFAULT_WORKERNAME = f"Node-{int(time.time())}"
-WORKER_VERSION = "3.24.0"
+WORKER_VERSION = "3.24.1"
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "DefaultInsecureSecret")
 
 SHUTDOWN_EVENT = threading.Event()
@@ -2691,6 +2691,15 @@ _SOURCE_READ_ERRORS = (
     'stream ends prematurely',
     'error opening input: end of file',
 )
+
+def _is_disk_full(log_buffer):
+    """True when the ffmpeg log says the output could not be written because
+    this machine's disk is full."""
+    for line in log_buffer[-60:]:
+        low = line.lower()
+        if 'no space left on device' in low or 'not enough space on the disk' in low:
+            return True
+    return False
 
 def _is_source_read_failure(log_buffer):
     """True when the ffmpeg log blames reading the input, not the encode."""
@@ -5550,6 +5559,11 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                 for _enc_attempt in range(3):
                     if SHUTDOWN_EVENT.is_set(): break
                     if _enc_attempt > 0:
+                        # A full disk fails every attempt the same way, and it
+                        # is not the subtitles' fault: 3.24.0 answered it by
+                        # encoding the film again without them.
+                        if _is_disk_full(log_buffer):
+                            break
                         # An mp4-muxer assertion (movenc "next_dts <= 0x7fffffff")
                         # is data-dependent and NOT fixed by re-running: it comes
                         # from a bad timestamp/duration in a mapped stream, and in
@@ -5756,7 +5770,7 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
 
                 if single_mode: print_progress(worker_id, total_sec, total_sec, prefix='Enc', suffix='OK')
 
-                _keep_partial = False
+                _keep_partial = False; _wf_disk_full = False
                 if proc and (proc.returncode == 0 or _wf_stall_salvaged) and os.path.exists(local_dst):
                     final_size_bytes = os.path.getsize(local_dst)
                     final_size = final_size_bytes / 1024 / 1024
@@ -5865,6 +5879,11 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                                    f"FFmpeg exited with code {_ffmpeg_rc_text(rc)}")
                     if _wf_trunc_note:
                         err_msg = f"Truncated output ({_wf_trunc_note}) — source stream interrupted"
+                    _wf_disk_full = _is_disk_full(log_buffer)
+                    if _wf_disk_full:
+                        # "Aborted" hands the job back without counting
+                        # against it, as the check before the encode does.
+                        err_msg = "Aborted: insufficient disk space on the worker"
                     if SHUTDOWN_EVENT.is_set(): err_msg = "Aborted by user/update"
 
                     d = WORKER_DETAILS.get(worker_id)
@@ -5908,6 +5927,12 @@ def worker_task(worker_id, manager_url, temp_dir, quota_tracker, single_mode=Fal
                 if os.path.exists(local_dst) and not _keep_partial: os.remove(local_dst)
                 if os.path.exists(raw_log_path): os.remove(raw_log_path)
                 if os.path.exists(gz_log_path): os.remove(gz_log_path)
+                if _wf_disk_full and not SHUTDOWN_EVENT.is_set():
+                    # Do not take the next job straight into the same full disk.
+                    log(worker_id, "This machine's disk is full. The job was handed back; "
+                                   "waiting 10 minutes before taking another.", "ERROR")
+                    update_status("Disk full")
+                    SHUTDOWN_EVENT.wait(600)
             else:
                 if single_mode and not _plain_log():
                     with CONSOLE_LOCK:

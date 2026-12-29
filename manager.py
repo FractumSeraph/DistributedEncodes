@@ -3647,8 +3647,21 @@ def _assemble_job(job_id):
         warn = None
         src_dur = jrow['source_duration_sec'] or 0
         final_probe = _probe_media(out_tmp)
-        if src_dur and final_probe and abs(final_probe['duration'] - src_dur) > 2.0:
-            warn = f"CHUNK ASSEMBLY DRIFT ({final_probe['duration']:.1f}s vs source {src_dur:.1f}s)"
+        # The source's duration is that of its longest track, which may be a
+        # second soundtrack or a subtitle line that the encode does not keep.
+        # When the lengths of its picture and its sound are known, a film as
+        # long as the longer of the two is complete.
+        _drift_ref = src_dur
+        try:
+            _dm = json.loads(jrow['stream_meta'] or '{}')
+            if _dm.get('len_v') == TRACK_LENGTHS_VERSION:
+                _kept = max(float(_dm.get('video_dur') or 0), float(_dm.get('audio_dur') or 0))
+                if _kept > 0:
+                    _drift_ref = _kept
+        except (TypeError, ValueError):
+            pass
+        if _drift_ref and final_probe and abs(final_probe['duration'] - _drift_ref) > 2.0:
+            warn = f"CHUNK ASSEMBLY DRIFT ({final_probe['duration']:.1f}s vs source {_drift_ref:.1f}s)"
         # The file's duration is that of its longest track, normally the audio,
         # which is encoded in one piece. A video chunk that came out short
         # (each may be off by a few seconds and still pass its own check)
@@ -6948,9 +6961,11 @@ def admin_action():
 _MAINT_TASKS = {
     'watermarks': {'script': 'find_watermarked.py', 'match': True},
     'defects':    {'script': 'find_silent.py',      'match': True},
+    'replaced':   {'script': 'compare_replaced.py', 'match': True},
 }
-_MAINT_FILES = ('watermarked.csv', 'watermark_scan.json',
-                'maintenance_watermarks.log', 'maintenance_defects.log')    # the logs in full
+_MAINT_FILES = ('watermarked.csv', 'watermark_scan.json', 'replaced_sizes.csv',
+                'maintenance_watermarks.log', 'maintenance_defects.log',    # the logs in full
+                'maintenance_replaced.log')
 _MAINT_PREVIEWS = 'watermark_previews'
 _maint_lock = threading.Lock()
 _maint_procs = {}        # task -> Popen started by this process

@@ -628,7 +628,7 @@ The admin action `requeue_back` (`POST /api/admin_action` with
   overrides the first place). Delete it yourself once the new encode is there.
 
 ### Running the checks without a shell on the server
-The two report-only checks can be started and read through the admin API
+The report-only checks can be started and read through the admin API
 (admin login required), for an admin who cannot log in to the server:
 ```bash
 curl -u admin:PASS -H 'Content-Type: application/json' -d '{"task":"watermarks","match":"x264-OFT"}' https://HOST/api/maintenance
@@ -636,7 +636,10 @@ curl -u admin:PASS 'https://HOST/api/maintenance?task=watermarks'          # run
 curl -u admin:PASS 'https://HOST/api/maintenance/file?name=watermarked.csv'
 curl -u admin:PASS 'https://HOST/api/maintenance/file?name=maintenance_defects.log'   # a check's whole output
 ```
-`task` is `watermarks` (`find_watermarked.py`) or `defects` (`find_silent.py`).
+`task` is `watermarks` (`find_watermarked.py`), `defects` (`find_silent.py`) or
+`replaced` (`compare_replaced.py`: are the new encodes of films re-queued with
+`requeue_back` smaller than the ones set aside, and as good; it measures a dozen
+against their sources and writes `replaced_sizes.csv`).
 For `defects`, `match` checks only the files whose path contains the text (several
 texts separated by `|`) and lists each of them with what was found, faulty or not:
 the quick way to look at a few films after a re-encode.
