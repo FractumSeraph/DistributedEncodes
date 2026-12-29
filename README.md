@@ -625,7 +625,10 @@ The admin action `requeue_back` (`POST /api/admin_action` with
 - keeps the current output: the file is moved (renamed, never copied) to
   `replaced_media/` next to the completed folder, or to `_replaced/` inside it
   when that would be on another disk (`REPLACED_DIRECTORY` in `config.py`
-  overrides the first place). Delete it yourself once the new encode is there.
+  overrides the first place). Delete it once the new encode is there: the admin
+  action `delete_replaced` (no `job_id`) deletes the set-aside files whose job is
+  completed again and whose new file is in the library and newer, and leaves the
+  rest. With `"dry_run": true` it only counts.
 
 ### Running the checks without a shell on the server
 The report-only checks can be started and read through the admin API

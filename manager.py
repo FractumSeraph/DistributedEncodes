@@ -1606,6 +1606,66 @@ def _set_aside_output(job_id):
     return None, last_err
 
 
+def _delete_replaced(dry_run=False):
+    """Delete the set-aside outputs (see _set_aside_output) that have been
+    replaced: the job is 'completed' again and its new file is in the library,
+    is not empty and is newer than the set-aside one. Everything else is left
+    alone and counted: 'waiting' (the job is not finished yet) or listed under
+    'kept' with the reason. With dry_run nothing is deleted and the counts say
+    what would be."""
+    root = os.path.abspath(COMPLETED_DIRECTORY)
+    outside = os.path.abspath(REPLACED_DIRECTORY or os.path.join(os.path.dirname(root), 'replaced_media'))
+    with db_lock:
+        conn = db_handler.get_connection()
+        try:
+            rows = conn.execute("SELECT id, status FROM jobs").fetchall()
+        finally:
+            conn.close()
+    status = {}
+    for jid, st in rows:
+        p = _completed_path(jid)
+        if p:
+            status[os.path.relpath(p, root)] = st
+    out = {"status": "ok", "dry_run": bool(dry_run), "deleted": 0, "bytes": 0, "waiting": 0, "kept": []}
+    def _keep(rel, why):
+        if len(out["kept"]) < 50:
+            out["kept"].append({"file": rel.replace(os.sep, '/'), "reason": why})
+    for base in (outside, os.path.join(root, '_replaced')):
+        if not os.path.isdir(base):
+            continue
+        for dirpath, _dirs, names in os.walk(base, topdown=False):
+            for name in names:
+                if not name.lower().endswith('.mp4'):
+                    continue
+                old = os.path.join(dirpath, name)
+                rel = os.path.relpath(old, base)
+                new = os.path.join(root, rel)
+                st = status.get(rel)
+                try:
+                    if st is None:
+                        _keep(rel, "no job for this file")
+                    elif st != 'completed':
+                        out["waiting"] += 1
+                    elif not os.path.isfile(new) or os.path.getsize(new) <= 0:
+                        _keep(rel, "the job is completed but its file is not in the library")
+                    elif os.path.getmtime(new) <= os.path.getmtime(old):
+                        _keep(rel, "the file in the library is not newer than this one")
+                    else:
+                        size = os.path.getsize(old)
+                        if not dry_run:
+                            os.remove(old)
+                        out["deleted"] += 1
+                        out["bytes"] += size
+                except OSError as e:
+                    _keep(rel, str(e))
+            if not dry_run and dirpath != base:
+                try:
+                    os.rmdir(dirpath)            # only when it is empty now
+                except OSError:
+                    pass
+    return out
+
+
 def _get_or_probe_source_duration(job_id, source_type, source_url, cached_dur):
     """Return the source video's duration in seconds, using the stored value if
     present, otherwise probing the source once and caching it on the job row.
@@ -6822,6 +6882,15 @@ def admin_action():
     post_commit_logs = []
     purged = None
     moved_to = _move_err = None
+
+    if action == 'delete_replaced':
+        # The old outputs that requeue_back moved aside, once their job has
+        # been encoded again. Not under db_lock: it only reads the job list.
+        res = _delete_replaced(dry_run=bool(data.get('dry_run')))
+        if not res["dry_run"]:
+            log_event("WARN", f"Deleted {res['deleted']} replaced output(s), {res['bytes'] / 2**30:.1f} GB "
+                              f"({res['waiting']} still wait for their new encode, {len(res['kept'])} kept).")
+        return jsonify(res)
 
     with db_lock:
         conn = db_handler.get_connection(); c = conn.cursor()
