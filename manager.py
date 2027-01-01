@@ -1301,6 +1301,33 @@ _last_completion = time.time()
 
 REQUEST_IO_TIMEOUT_SEC = 300
 
+def _limit_request_read_time():
+    """Give gunicorn's own reading of a request the same idle limit. The hook
+    below only runs once a request has been parsed: a connection that sends
+    part of a request and then goes quiet (a client or proxy that vanished
+    mid-request) is read by gunicorn on a socket with no timeout, holds its
+    thread for good, and is never seen by the application. Eight of those and
+    the manager answers nothing while looking idle. Every read gunicorn makes
+    goes through SocketUnreader.chunk, so the limit is set there."""
+    try:
+        from gunicorn.http import unreader as _gu
+        _orig_chunk = _gu.SocketUnreader.chunk
+    except Exception:
+        return                                   # not running under gunicorn
+    if getattr(_orig_chunk, '_fractum_limited', False):
+        return
+    def chunk(self, *args, **kwargs):            # the signature differs between gunicorn versions
+        try:
+            if self.sock.gettimeout() is None:   # blocking with no limit
+                self.sock.settimeout(REQUEST_IO_TIMEOUT_SEC)
+        except Exception:
+            pass
+        return _orig_chunk(self, *args, **kwargs)
+    chunk._fractum_limited = True
+    _gu.SocketUnreader.chunk = chunk
+
+_limit_request_read_time()
+
 def _track_request_start():
     # gunicorn's threaded worker reads and writes each request on a blocking
     # socket with NO timeout, so a peer that vanishes mid-upload or
@@ -1383,16 +1410,42 @@ def _summarise_inflight(inflight):
              for r, a in sorted(by_route.items(), key=lambda kv: -len(kv[1]))]
     return "; ".join(parts)
 
+def _self_probe():
+    """True when THIS process answered its own /api/ping just now. A 200 alone
+    is not enough: the port may belong to something else (another bind address,
+    a second manager), so the request must also show up as completed here."""
+    started = time.time()
+    try:
+        r = requests.get(f"http://127.0.0.1:{SERVER_PORT}/api/ping", timeout=20)
+    except Exception:
+        return False
+    return r.status_code == 200 and _last_completion >= started - 1
+
 def _request_watchdog():
     diagnosed = False
+    # The in-flight count only sees requests that reached the application. A
+    # server that has stopped handing requests over at all (its threads held
+    # before a request is parsed, or its accept loop stuck) has none in flight
+    # and looked healthy: on 2027-01-01 the manager answered nothing for 3.7
+    # hours and did not notice. So the watchdog also asks itself. The probe is
+    # armed only once it has worked, i.e. once the address is known to be ours.
+    probe_armed = False
+    probe_failing_since = None
     while True:
         time.sleep(30)
         try:
+            if _self_probe():
+                probe_armed = True
+                probe_failing_since = None
+            elif probe_armed and probe_failing_since is None:
+                probe_failing_since = time.time()
             now = time.time()
             with _inflight_lock:
                 inflight = dict(_inflight)
                 idle = now - _last_completion
-            wedged = len(inflight) >= WEDGE_MIN_INFLIGHT and idle >= WEDGE_DUMP_SEC
+            unanswered = (probe_failing_since is not None
+                          and now - probe_failing_since >= WEDGE_DUMP_SEC)
+            wedged = idle >= WEDGE_DUMP_SEC and (len(inflight) >= WEDGE_MIN_INFLIGHT or unanswered)
             if not wedged:
                 if diagnosed:
                     _watchdog_note("INFO", "Request threads are completing again.")
@@ -1401,7 +1454,9 @@ def _request_watchdog():
             if not diagnosed:
                 diagnosed = True
                 path = _bounded(_dump_thread_stacks, 30, inflight, idle) or "(dump failed)"
-                _watchdog_note("ERROR", f"Request threads WEDGED: {len(inflight)} in flight, none "
+                _what = ("Request threads WEDGED" if len(inflight) >= WEDGE_MIN_INFLIGHT
+                         else "The manager does not answer its own /api/ping")
+                _watchdog_note("ERROR", f"{_what}: {len(inflight)} in flight, none "
                                         f"completed for {idle/60:.0f} min. {_summarise_inflight(inflight)}. "
                                         f"Thread stacks: {path}")
             if idle >= WEDGE_RESTART_SEC:
